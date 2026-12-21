@@ -1,5 +1,5 @@
 // ui_audio.c — Subtle programmatic UI sound effects (no audio files)
-#include "vtree.h"
+#include "ui_audio.h"
 #include <stdlib.h>
 #define _USE_MATH_DEFINES
 #include <math.h>
@@ -69,37 +69,37 @@ static void ui_play_sine(int f0, int f1, int ms, float vol) {
     free(buf);
 }
 
-void ui_sound_navigate(void) {
-    if (!cfg.ui_sounds) return;
+void ui_sound_navigate(AppContext *ctx) {
+    if (!ctx->config.cfg.ui_sounds) return;
     ui_play_tone(600, 600, 12, 0.05f);
 }
 
-void ui_sound_confirm(void) {
-    if (!cfg.ui_sounds) return;
+void ui_sound_confirm(AppContext *ctx) {
+    if (!ctx->config.cfg.ui_sounds) return;
     ui_play_sine(440, 880, 50, 0.12f);
 }
 
-void ui_sound_back(void) {
-    if (!cfg.ui_sounds) return;
+void ui_sound_back(AppContext *ctx) {
+    if (!ctx->config.cfg.ui_sounds) return;
     ui_play_sine(600, 300, 45, 0.10f);
 }
 
-void ui_sound_mark(void) {
-    if (!cfg.ui_sounds) return;
+void ui_sound_mark(AppContext *ctx) {
+    if (!ctx->config.cfg.ui_sounds) return;
     ui_play_tone(550, 770, 30, 0.11f);
 }
 
-void ui_sound_tab(void) {
-    if (!cfg.ui_sounds) return;
+void ui_sound_tab(AppContext *ctx) {
+    if (!ctx->config.cfg.ui_sounds) return;
     ui_play_tone(440, 550, 22, 0.09f);
 }
 
-void ui_sound_osk_type(void) {
-    if (!cfg.ui_sounds) return;
+void ui_sound_osk_type(AppContext *ctx) {
+    if (!ctx->config.cfg.ui_sounds) return;
     ui_play_tone(900, 900, 9, 0.05f);
 }
 
-void ui_sound_osk_bksp(void) {
-    if (!cfg.ui_sounds) return;
+void ui_sound_osk_bksp(AppContext *ctx) {
+    if (!ctx->config.cfg.ui_sounds) return;
     ui_play_tone(600, 600, 9, 0.04f);
 }

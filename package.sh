@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-VERSION=$(grep -oP '(?<=#define VTREE_VERSION ")[^"]+' main.c)
+VERSION=$(grep -oP '(?<=#define VTREE_VERSION ")[^"]+' version.h)
 FOLDER="vTree Gold"
 ARCHIVE="vTree Gold ${VERSION}"
 

@@ -4,6 +4,9 @@
 # All keys are optional; omitting a key uses the built-in default shown here.
 
 [General]
+# Config format. 2: the FontSize keys below are "auto" or a size in pixels.
+# A file without this line is read as the older format (see FontSize below).
+ConfigVersion=2
 # Show dotfiles and hidden entries in the file browser (true / false)
 ShowHidden=false
 # Remember the last open directory in each pane across sessions (true / false)
@@ -28,12 +31,16 @@ ScreenWidth=0
 ScreenHeight=0
 # Display rotation: 0=none  1=90° CW  2=180°  3=270° CW
 Rotation=0
-# Font sizes in points for each UI layer
-FontSizeList=18
-FontSizeHeader=18
-FontSizeFooter=18
-FontSizeMenu=18
-FontSizeHex=16
+# Font sizes for each UI layer.
+# auto = scale with the screen (18 px at 640x480, larger on larger screens);
+# a number = fixed size in pixels (8..128; Settings offers 8 up to the screen's maximum).
+# In a file without ConfigVersion=2, a number equal to an old default (18 for List and
+# Menu; 14 or 18 for Header and Footer; 16 for Hex) is read as auto.
+FontSizeList=auto
+FontSizeHeader=auto
+FontSizeFooter=auto
+FontSizeMenu=auto
+FontSizeHex=auto
 # Font filename (basename only, e.g. font.ttf) inside the fonts/ folder.
 # Leave blank to use the first font found in fonts/.
 FontFile=

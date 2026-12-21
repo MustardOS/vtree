@@ -1,14 +1,23 @@
-// keyboard.c — On-screen keyboard (OSK): key tables, logic, and render
+// keyboard.c — On-screen keyboard (OSK): key tables, logic, input and render
 // ---------------------------------------------------------------------------
-// The event-loop wiring (input handling, auto-repeat state) lives in main.c
-// following the same pattern as viewer.c / hexview.c.
+// The auto-repeat state and timing live in main.c; osk_handle_button() says
+// which repeat to start.
 // ---------------------------------------------------------------------------
 
-#include "vtree.h"
+#include "keyboard.h"
+#include "dialogs.h"
+#include "fileactions.h"
+#include "fonts.h"
+#include "kbd_labels.h"
+#include "lang.h"
+#include "osk_field.h"
+#include "osk_layout.h"
+#include "render.h"
+#include "ui_audio.h"
+#include "ui_draw.h"
+#include "viewer.h"
 #include <stdio.h>
 #include <string.h>
-#include <errno.h>
-#include <sys/stat.h>
 
 // ---------------------------------------------------------------------------
 // OSK: keymaps (3 layers × 4 rows × 10 cols)
@@ -17,8 +26,10 @@
 // Special: shifted-number symbols at top, brackets/math row 1, punctuation row 2,
 //          numbers as fallback row 3 (avoids a Y-press to type e.g. "v2").
 // ---------------------------------------------------------------------------
-#define OSK_COLS      10
-#define OSK_CHAR_ROWS  4
+// OSK_COLS and OSK_CHAR_ROWS come from osk_layout.h.
+
+// Most bytes the text can hold (osk.buf is 256, with the NUL and a spare byte)
+#define OSK_MAX_LEN 254
 
 static const char osk_keys[OSK_LAYER_COUNT][OSK_CHAR_ROWS][OSK_COLS] = {
     { // OSK_LOWER  (Y → OSK_UPPER)
@@ -44,527 +55,650 @@ static const char osk_keys[OSK_LAYER_COUNT][OSK_CHAR_ROWS][OSK_COLS] = {
 static const char *osk_layer_labels[OSK_LAYER_COUNT] = { "OSK_Layer_Lower", "OSK_Layer_Upper", "OSK_Layer_Special" };
 
 // Action row (below the key grid): TAB | SPACE (wide) | ENTER
-#define OSK_ACT_COUNT  3
 #define OSK_ACT_TAB    0
 #define OSK_ACT_SPACE  1
 #define OSK_ACT_ENTER  2
-static const char *osk_act_labels[OSK_ACT_COUNT] = { "OSK_Tab", "OSK_Space", "OSK_Enter" };
-
-// ---------------------------------------------------------------------------
-// Globals — extern-declared in vtree.h
-// ---------------------------------------------------------------------------
-OSKState  osk;
-OSKPurpose osk_purpose  = OSK_FOR_RENAME;
-char      *osk_path_target = NULL;
+static const char *osk_act_labels[OSK_ACT_COLS] = { "OSK_Tab", "OSK_Space", "OSK_Enter" };
 
 // ---------------------------------------------------------------------------
 // OSK — logic
 // ---------------------------------------------------------------------------
 
+// Counts keyboard sessions, for the render caches (see draw_osk).  Static,
+// main thread only.
+static unsigned osk_session;
+
 // Common init shared by all entry points
-void osk_init_common(void) {
-    osk.row         = 0;
-    osk.col         = 0;
-    osk.layer       = OSK_UPPER;
-    osk.insert_mode = true;   // start in INSERT mode
-    osk.kb_visible  = true;   // keyboard shown by default
+static void osk_init_common(AppContext *ctx) {
+    osk_session++;
+    ctx->input.osk.row         = 0;
+    ctx->input.osk.col         = 0;
+    ctx->input.osk.layer       = OSK_UPPER;
+    ctx->input.osk.insert_mode = true;   // start in INSERT mode
+    ctx->input.osk.kb_visible  = true;   // keyboard shown by default
 }
 
 // Insert character at cursor position (insert or overwrite)
-void osk_type(char ch) {
-    if (osk.insert_mode) {
-        if (osk.len >= 254) return;
-        memmove(&osk.buf[osk.cursor + 1], &osk.buf[osk.cursor], osk.len - osk.cursor + 1);
-        osk.buf[osk.cursor] = ch;
-        osk.len++;
-        osk.cursor++;
+static void osk_type(AppContext *ctx, char ch) {
+    if (ctx->input.osk.insert_mode) {
+        if (ctx->input.osk.len >= OSK_MAX_LEN) return;
+        memmove(&ctx->input.osk.buf[ctx->input.osk.cursor + 1], &ctx->input.osk.buf[ctx->input.osk.cursor], ctx->input.osk.len - ctx->input.osk.cursor + 1);
+        ctx->input.osk.buf[ctx->input.osk.cursor] = ch;
+        ctx->input.osk.len++;
+        ctx->input.osk.cursor++;
     } else {
-        if (osk.cursor < osk.len) {
-            osk.buf[osk.cursor] = ch;
-            osk.cursor++;
-        } else if (osk.len < 254) {
-            osk.buf[osk.len] = ch;
-            osk.len++;
-            osk.buf[osk.len] = '\0';
-            osk.cursor++;
+        if (ctx->input.osk.cursor < ctx->input.osk.len) {
+            ctx->input.osk.buf[ctx->input.osk.cursor] = ch;
+            ctx->input.osk.cursor++;
+        } else if (ctx->input.osk.len < OSK_MAX_LEN) {
+            ctx->input.osk.buf[ctx->input.osk.len] = ch;
+            ctx->input.osk.len++;
+            ctx->input.osk.buf[ctx->input.osk.len] = '\0';
+            ctx->input.osk.cursor++;
         }
     }
 }
 
 // Backspace: delete character to the left of cursor
-void osk_backspace(void) {
-    if (osk.cursor <= 0) return;
-    memmove(&osk.buf[osk.cursor - 1], &osk.buf[osk.cursor], osk.len - osk.cursor + 1);
-    osk.len--;
-    osk.cursor--;
+void osk_backspace(AppContext *ctx) {
+    if (ctx->input.osk.cursor <= 0) return;
+    memmove(&ctx->input.osk.buf[ctx->input.osk.cursor - 1], &ctx->input.osk.buf[ctx->input.osk.cursor], ctx->input.osk.len - ctx->input.osk.cursor + 1);
+    ctx->input.osk.len--;
+    ctx->input.osk.cursor--;
 }
 
-void osk_cycle_layer(void) {
-    switch (osk.layer) {
-        case OSK_UPPER:   osk.layer = OSK_LOWER;   break;
-        case OSK_LOWER:   osk.layer = OSK_SPECIAL;  break;
-        default:          osk.layer = OSK_UPPER;   break;
+static void osk_cycle_layer(AppContext *ctx) {
+    switch (ctx->input.osk.layer) {
+        case OSK_UPPER:   ctx->input.osk.layer = OSK_LOWER;   break;
+        case OSK_LOWER:   ctx->input.osk.layer = OSK_SPECIAL;  break;
+        default:          ctx->input.osk.layer = OSK_UPPER;   break;
     }
 }
 
 // Move text cursor (caret) left/right within buffer
-void osk_cursor_left(void)  { if (osk.cursor > 0)       osk.cursor--; }
-void osk_cursor_right(void) { if (osk.cursor < osk.len)  osk.cursor++; }
+void osk_cursor_left(AppContext *ctx)  { if (ctx->input.osk.cursor > 0)       ctx->input.osk.cursor--; }
+void osk_cursor_right(AppContext *ctx) { if (ctx->input.osk.cursor < ctx->input.osk.len)  ctx->input.osk.cursor++; }
 
 // D-pad navigation within the keyboard grid
-void osk_move(int dr, int dc) {
+void osk_move(AppContext *ctx, int dr, int dc) {
     if (dr != 0) {
-        int nr = (osk.row + dr + OSK_CHAR_ROWS + 1) % (OSK_CHAR_ROWS + 1);
-        if (osk.row < OSK_CHAR_ROWS && nr == OSK_CHAR_ROWS)
-            osk.col = (osk.col * OSK_ACT_COUNT) / OSK_COLS;
-        else if (osk.row == OSK_CHAR_ROWS && nr < OSK_CHAR_ROWS)
-            osk.col = (osk.col * OSK_COLS) / OSK_ACT_COUNT;
-        osk.row = nr;
+        int nr = (ctx->input.osk.row + dr + OSK_CHAR_ROWS + 1) % (OSK_CHAR_ROWS + 1);
+        if (ctx->input.osk.row < OSK_CHAR_ROWS && nr == OSK_CHAR_ROWS)
+            ctx->input.osk.col = (ctx->input.osk.col * OSK_ACT_COLS) / OSK_COLS;
+        else if (ctx->input.osk.row == OSK_CHAR_ROWS && nr < OSK_CHAR_ROWS)
+            ctx->input.osk.col = (ctx->input.osk.col * OSK_COLS) / OSK_ACT_COLS;
+        ctx->input.osk.row = nr;
     }
     if (dc != 0) {
-        int max = (osk.row == OSK_CHAR_ROWS) ? OSK_ACT_COUNT : OSK_COLS;
-        osk.col = (osk.col + dc + max) % max;
+        int max = (ctx->input.osk.row == OSK_CHAR_ROWS) ? OSK_ACT_COLS : OSK_COLS;
+        ctx->input.osk.col = (ctx->input.osk.col + dc + max) % max;
     }
 }
 
 // ---------------------------------------------------------------------------
 // OSK confirm — commit based on purpose (defined before osk_press)
 // ---------------------------------------------------------------------------
-void osk_confirm(void) {
-    if (osk_purpose == OSK_FOR_RENAME) {
-        if (osk.len == 0) return;
-        char old_path[MAX_PATH], new_path[MAX_PATH];
-        join_path(old_path, osk.dir_path, osk.orig_name);
-        join_path(new_path, osk.dir_path, osk.buf);
-        if (strcmp(old_path, new_path) != 0) {
-            vtree_log("[rename] %s -> %s\n", old_path, new_path);
-            if (rename(old_path, new_path) != 0)
-                vtree_log("[rename] FAILED (errno %d: %s)\n", errno, strerror(errno));
-            load_dir(0, panes[0].current_path);
-            load_dir(1, panes[1].current_path);
-        }
-        current_mode = MODE_EXPLORER;
-    } else if (osk_purpose == OSK_FOR_NEW_FILE) {
-        if (osk.len == 0) { current_mode = MODE_EXPLORER; osk_purpose = OSK_FOR_RENAME; return; }
-        char new_path[MAX_PATH];
-        join_path(new_path, osk.dir_path, osk.buf);
-        vtree_log("[newfile] %s\n", new_path);
-        FILE *f = fopen(new_path, "wb");
-        if (f) fclose(f);
-        else vtree_log("[newfile] FAILED (errno %d: %s)\n", errno, strerror(errno));
-        load_dir(0, panes[0].current_path);
-        load_dir(1, panes[1].current_path);
-        current_mode = MODE_EXPLORER;
-    } else if (osk_purpose == OSK_FOR_NEW_DIR) {
-        if (osk.len == 0) { current_mode = MODE_EXPLORER; osk_purpose = OSK_FOR_RENAME; return; }
-        char new_path[MAX_PATH];
-        join_path(new_path, osk.dir_path, osk.buf);
-        vtree_log("[mkdir] %s\n", new_path);
-        if (mkdir(new_path, 0755) != 0)
-            vtree_log("[mkdir] FAILED (errno %d: %s)\n", errno, strerror(errno));
-        load_dir(0, panes[0].current_path);
-        load_dir(1, panes[1].current_path);
-        current_mode = MODE_EXPLORER;
-    } else if (osk_purpose == OSK_FOR_SETTINGS_PATH) {
-        if (osk_path_target && osk.len > 0)
-            strncpy(osk_path_target, osk.buf, MAX_PATH - 1);
-        osk_path_target = NULL;
-        current_mode    = MODE_SETTINGS;
-    } else if (osk_purpose == OSK_FOR_TV_SEARCH) {
-        viewer_search_commit(osk.buf);  // sets current_mode = MODE_VIEW_TEXT
-    } else { // OSK_FOR_TEXT_EDIT
-        viewer_osk_commit(osk.buf);
+// Say why a typed name was not used; the message box shows over the explorer.
+static void report_name(AppContext *ctx, FileactionsName result) {
+    const char *key = NULL;
+    switch (result) {
+    case FILEACTIONS_NAME_OK:      return;
+    case FILEACTIONS_NAME_INVALID: key = "Error_NameInvalid"; break;
+    case FILEACTIONS_NAME_EXISTS:  key = "Error_NameExists";  break;
+    case FILEACTIONS_NAME_FAILED:  key = "Error_NameFailed";  break;
     }
-    osk_purpose = OSK_FOR_RENAME;
+    dialogs_message_open(ctx, tr("Error_NameTitle"), tr(key));
+}
+
+static void osk_confirm(AppContext *ctx) {
+    if (ctx->input.osk_purpose == OSK_FOR_RENAME) {
+        report_name(ctx, fileactions_rename(ctx, ctx->input.osk.dir_path, ctx->input.osk.orig_name, ctx->input.osk.buf));
+        ctx->explorer.current_mode = MODE_EXPLORER;
+    } else if (ctx->input.osk_purpose == OSK_FOR_NEW_FILE) {
+        report_name(ctx, fileactions_new_file(ctx, ctx->input.osk.dir_path, ctx->input.osk.buf));
+        ctx->explorer.current_mode = MODE_EXPLORER;
+    } else if (ctx->input.osk_purpose == OSK_FOR_NEW_DIR) {
+        report_name(ctx, fileactions_new_dir(ctx, ctx->input.osk.dir_path, ctx->input.osk.buf));
+        ctx->explorer.current_mode = MODE_EXPLORER;
+    } else if (ctx->input.osk_purpose == OSK_FOR_SETTINGS_PATH) {
+        // Written back only if the text was changed (the target may be a longer path
+        // than the field holds, which an unchanged Confirm must not truncate)
+        if (ctx->input.osk_path_target && ctx->input.osk.len > 0 &&
+            strcmp(ctx->input.osk.buf, ctx->input.osk.orig_name) != 0)
+            strncpy(ctx->input.osk_path_target, ctx->input.osk.buf, MAX_PATH - 1);
+        ctx->input.osk_path_target = NULL;
+        ctx->explorer.current_mode    = MODE_SETTINGS;
+    } else if (ctx->input.osk_purpose == OSK_FOR_TV_SEARCH) {
+        viewer_search_commit(ctx, ctx->input.osk.buf);  // sets current_mode = MODE_VIEW_TEXT
+    } else { // OSK_FOR_TEXT_EDIT
+        viewer_osk_commit(ctx, ctx->input.osk.buf);
+    }
+    ctx->input.osk_purpose = OSK_FOR_RENAME;
 }
 
 // A-button / action-row press
-void osk_press(void) {
-    if (osk.row < OSK_CHAR_ROWS) {
-        osk_type(osk_keys[osk.layer][osk.row][osk.col]);
+static void osk_press(AppContext *ctx) {
+    if (ctx->input.osk.row < OSK_CHAR_ROWS) {
+        osk_type(ctx, osk_keys[ctx->input.osk.layer][ctx->input.osk.row][ctx->input.osk.col]);
     } else {
-        switch (osk.col) {
-            case OSK_ACT_TAB:   osk_type('\t'); break;
-            case OSK_ACT_SPACE: osk_type(' ');  break;
-            case OSK_ACT_ENTER: osk_confirm();  break;
+        switch (ctx->input.osk.col) {
+            case OSK_ACT_TAB:   osk_type(ctx, '\t'); break;
+            case OSK_ACT_SPACE: osk_type(ctx, ' ');  break;
+            case OSK_ACT_ENTER: osk_confirm(ctx);  break;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// OSK — input
+// ---------------------------------------------------------------------------
+
+// Leave the OSK for wherever its purpose came from.
+static void osk_cancel(AppContext *ctx) {
+    if (ctx->input.osk_purpose == OSK_FOR_TEXT_EDIT) {
+        viewer_close(ctx);
+        ctx->explorer.current_mode = MODE_VIEW_TEXT;
+    } else if (ctx->input.osk_purpose == OSK_FOR_TV_SEARCH) {
+        ctx->explorer.current_mode = MODE_VIEW_TEXT;
+    } else if (ctx->input.osk_purpose == OSK_FOR_SETTINGS_PATH) {
+        ctx->input.osk_path_target = NULL;
+        ctx->explorer.current_mode = MODE_SETTINGS;
+    } else {
+        ctx->explorer.current_mode = MODE_EXPLORER;
+    }
+    ctx->input.osk_purpose = OSK_FOR_RENAME;
+}
+
+// L1 / R1  → caret left / right (always, with their own held flags).
+// D-pad    → grid navigation when kb_visible; caret when hidden.
+// All face/menu buttons use cfg.osk_k_* (fully rebindable).
+OskResult osk_handle_button(AppContext *ctx, SDL_GameControllerButton btn) {
+    if (btn == ctx->config.cfg.osk_k_cancel) {
+        osk_cancel(ctx);
+    } else if (btn == ctx->config.cfg.osk_k_type && !ctx->input.osk.kb_visible) {
+        ui_sound_osk_type(ctx);
+        osk_confirm(ctx);
+    } else if (btn == ctx->config.cfg.osk_k_shift) {
+        osk_cycle_layer(ctx);
+    } else if (btn == ctx->config.cfg.osk_k_ins) {
+        ctx->input.osk.insert_mode = !ctx->input.osk.insert_mode;
+    } else if (btn == ctx->config.cfg.osk_k_toggle) {
+        ctx->input.osk.kb_visible = !ctx->input.osk.kb_visible;
+    } else if (btn == ctx->config.cfg.osk_k_type) {
+        ui_sound_osk_type(ctx);
+        osk_press(ctx);
+    } else if (btn == ctx->config.cfg.osk_k_bksp) {
+        ui_sound_osk_bksp(ctx);
+        osk_backspace(ctx);
+        return OSK_HOLD_BKSP;
+    } else if (btn == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) {
+        osk_cursor_left(ctx);
+        return OSK_HOLD_CARET_LEFT;
+    } else if (btn == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
+        osk_cursor_right(ctx);
+        return OSK_HOLD_CARET_RIGHT;
+    } else if (btn == SDL_CONTROLLER_BUTTON_DPAD_UP) {
+        if (ctx->input.osk.kb_visible) { osk_move(ctx, -1, 0); return OSK_HOLD_UP; }
+    } else if (btn == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
+        if (ctx->input.osk.kb_visible) { osk_move(ctx, +1, 0); return OSK_HOLD_DOWN; }
+    } else if (btn == SDL_CONTROLLER_BUTTON_DPAD_LEFT) {
+        if (ctx->input.osk.kb_visible) osk_move(ctx, 0, -1);
+        else                           osk_cursor_left(ctx);
+        return OSK_HOLD_LEFT;
+    } else if (btn == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
+        if (ctx->input.osk.kb_visible) osk_move(ctx, 0, +1);
+        else                           osk_cursor_right(ctx);
+        return OSK_HOLD_RIGHT;
+    }
+    return OSK_DONE;
 }
 
 // ---------------------------------------------------------------------------
 // OSK entry points
 // ---------------------------------------------------------------------------
 
-void osk_enter(const char *dir, const char *filename) {
-    memset(&osk, 0, sizeof(osk));
-    strncpy(osk.dir_path,  dir,      MAX_PATH - 1); osk.dir_path[MAX_PATH - 1] = '\0';
-    strncpy(osk.orig_name, filename, 255);           osk.orig_name[255] = '\0';
-    strncpy(osk.buf,       filename, 255);           osk.buf[255] = '\0';
-    osk.len    = (int)strlen(osk.buf);
-    osk.cursor = osk.len;
-    osk_init_common();
-    current_mode = MODE_OSK;
+void osk_enter(AppContext *ctx, const char *dir, const char *filename) {
+    memset(&ctx->input.osk, 0, sizeof(ctx->input.osk));
+    strncpy(ctx->input.osk.dir_path,  dir,      MAX_PATH - 1); ctx->input.osk.dir_path[MAX_PATH - 1] = '\0';
+    strncpy(ctx->input.osk.orig_name, filename, 255);           ctx->input.osk.orig_name[255] = '\0';
+    strncpy(ctx->input.osk.buf,       filename, 255);           ctx->input.osk.buf[255] = '\0';
+    ctx->input.osk.len    = (int)strlen(ctx->input.osk.buf);
+    ctx->input.osk.cursor = ctx->input.osk.len;
+    osk_init_common(ctx);
+    ctx->explorer.current_mode = MODE_OSK;
 }
 
 // Entry point for settings path editing
-void osk_enter_path(char *target, const char *current_val) {
-    memset(&osk, 0, sizeof(osk));
-    strncpy(osk.buf,       current_val, 255); osk.buf[255] = '\0';
-    strncpy(osk.orig_name, current_val, 255); osk.orig_name[255] = '\0';
-    osk.len         = (int)strlen(osk.buf);
-    osk.cursor      = osk.len;
-    osk_path_target = target;
-    osk_init_common();
-    osk_purpose  = OSK_FOR_SETTINGS_PATH;
-    current_mode = MODE_OSK;
+void osk_enter_path(AppContext *ctx, char *target, const char *current_val) {
+    memset(&ctx->input.osk, 0, sizeof(ctx->input.osk));
+    strncpy(ctx->input.osk.buf,       current_val, 255); ctx->input.osk.buf[255] = '\0';
+    strncpy(ctx->input.osk.orig_name, current_val, 255); ctx->input.osk.orig_name[255] = '\0';
+    ctx->input.osk.len         = (int)strlen(ctx->input.osk.buf);
+    ctx->input.osk.cursor      = ctx->input.osk.len;
+    ctx->input.osk_path_target = target;
+    osk_init_common(ctx);
+    ctx->input.osk_purpose  = OSK_FOR_SETTINGS_PATH;
+    ctx->explorer.current_mode = MODE_OSK;
 }
 
 // Entry point for text-editor line editing
-void osk_enter_tv(const char *line_text) {
-    memset(&osk, 0, sizeof(osk));
-    strncpy(osk.buf,       line_text, 255); osk.buf[255] = '\0';
-    strncpy(osk.orig_name, line_text, 255); osk.orig_name[255] = '\0';
-    osk.len    = (int)strlen(osk.buf);
-    osk.cursor = osk.len;
-    osk_init_common();
-    osk_purpose  = OSK_FOR_TEXT_EDIT;
-    current_mode = MODE_OSK;
+void osk_enter_tv(AppContext *ctx, const char *line_text) {
+    memset(&ctx->input.osk, 0, sizeof(ctx->input.osk));
+    strncpy(ctx->input.osk.buf,       line_text, 255); ctx->input.osk.buf[255] = '\0';
+    strncpy(ctx->input.osk.orig_name, line_text, 255); ctx->input.osk.orig_name[255] = '\0';
+    ctx->input.osk.len    = (int)strlen(ctx->input.osk.buf);
+    ctx->input.osk.cursor = ctx->input.osk.len;
+    osk_init_common(ctx);
+    ctx->input.osk_purpose  = OSK_FOR_TEXT_EDIT;
+    ctx->explorer.current_mode = MODE_OSK;
 }
 
 // Entry point for viewer search input (pre-filled with last query)
-void osk_enter_search(const char *query) {
-    memset(&osk, 0, sizeof(osk));
-    strncpy(osk.buf,       query, 255); osk.buf[255] = '\0';
-    strncpy(osk.orig_name, query, 255); osk.orig_name[255] = '\0';
-    osk.len    = (int)strlen(osk.buf);
-    osk.cursor = osk.len;
-    osk_init_common();
-    osk_purpose  = OSK_FOR_TV_SEARCH;
-    current_mode = MODE_OSK;
+void osk_enter_search(AppContext *ctx, const char *query) {
+    memset(&ctx->input.osk, 0, sizeof(ctx->input.osk));
+    strncpy(ctx->input.osk.buf,       query, 255); ctx->input.osk.buf[255] = '\0';
+    strncpy(ctx->input.osk.orig_name, query, 255); ctx->input.osk.orig_name[255] = '\0';
+    ctx->input.osk.len    = (int)strlen(ctx->input.osk.buf);
+    ctx->input.osk.cursor = ctx->input.osk.len;
+    osk_init_common(ctx);
+    ctx->input.osk_purpose  = OSK_FOR_TV_SEARCH;
+    ctx->explorer.current_mode = MODE_OSK;
 }
 
 // Entry point for creating a new file or directory
-void osk_enter_new(const char *dir, bool is_dir) {
-    memset(&osk, 0, sizeof(osk));
-    strncpy(osk.dir_path, dir, MAX_PATH - 1); osk.dir_path[MAX_PATH - 1] = '\0';
-    osk.buf[0]    = '\0';
-    osk.len       = 0;
-    osk.cursor    = 0;
-    osk_init_common();
-    osk_purpose  = is_dir ? OSK_FOR_NEW_DIR : OSK_FOR_NEW_FILE;
-    current_mode = MODE_OSK;
+void osk_enter_new(AppContext *ctx, const char *dir, bool is_dir) {
+    memset(&ctx->input.osk, 0, sizeof(ctx->input.osk));
+    strncpy(ctx->input.osk.dir_path, dir, MAX_PATH - 1); ctx->input.osk.dir_path[MAX_PATH - 1] = '\0';
+    ctx->input.osk.buf[0]    = '\0';
+    ctx->input.osk.len       = 0;
+    ctx->input.osk.cursor    = 0;
+    osk_init_common(ctx);
+    ctx->input.osk_purpose  = is_dir ? OSK_FOR_NEW_DIR : OSK_FOR_NEW_FILE;
+    ctx->explorer.current_mode = MODE_OSK;
 }
 
 // ---------------------------------------------------------------------------
-// Returns a short, human-friendly label for a gamepad button.
-// "back" is shown as "Select" to match common handheld labelling.
+// btn_label() lives in kbd_labels.c (with the --keyb lookup), so it can be tested on its own.
 // ---------------------------------------------------------------------------
-const char *btn_label(SDL_GameControllerButton btn) {
-    if (btn == SDL_CONTROLLER_BUTTON_INVALID) return "---";
-
-    // In keyboard mode return the physical button label (or SDL key name as fallback).
-    // Checks are ordered by cfg logical fields so the label matches whichever action
-    // this button performs, not just its raw SDL name.
-    if (cfg.keyboard_mode) {
-        #define KBD_LABEL(field_btn, label_field, key_field) \
-            if (btn == (field_btn)) return (label_field)[0] ? (label_field) : SDL_GetKeyName(key_field)
-        KBD_LABEL(cfg.k_confirm,              cfg.kbd_label_confirm, cfg.kbd_k_confirm);
-        KBD_LABEL(cfg.k_back,                 cfg.kbd_label_back,    cfg.kbd_k_back);
-        KBD_LABEL(cfg.k_menu,                 cfg.kbd_label_menu,    cfg.kbd_k_menu);
-        KBD_LABEL(cfg.k_mark,                 cfg.kbd_label_mark,    cfg.kbd_k_mark);
-        KBD_LABEL(cfg.k_pgup,                 cfg.kbd_label_pgup,    cfg.kbd_k_pgup);
-        KBD_LABEL(cfg.k_pgdn,                 cfg.kbd_label_pgdn,    cfg.kbd_k_pgdn);
-        KBD_LABEL(cfg.k_menu2,                cfg.kbd_label_menu2,   cfg.kbd_k_menu2);
-        KBD_LABEL(SDL_CONTROLLER_BUTTON_X,    cfg.kbd_label_x,       cfg.kbd_k_x);
-        KBD_LABEL(SDL_CONTROLLER_BUTTON_START,cfg.kbd_label_start,   cfg.kbd_k_start);
-        #undef KBD_LABEL
-        return "?";
-    }
-
-    const char *s = SDL_GameControllerGetStringForButton(btn);
-    if (!s) return "?";
-    if (strcmp(s, "a")             == 0) return "A";
-    if (strcmp(s, "b")             == 0) return "B";
-    if (strcmp(s, "x")             == 0) return "X";
-    if (strcmp(s, "y")             == 0) return "Y";
-    if (strcmp(s, "start")         == 0) return "Start";
-    if (strcmp(s, "guide")         == 0) return "Guide";
-    if (strcmp(s, "back")          == 0) return "Select";
-    if (strcmp(s, "leftshoulder")  == 0) return "L1";
-    if (strcmp(s, "rightshoulder") == 0) return "R1";
-    if (strcmp(s, "leftstick")     == 0) return "L3";
-    if (strcmp(s, "rightstick")    == 0) return "R3";
-    if (strcmp(s, "misc1")         == 0) return "Extra";
-    return s;
-}
 
 // ---------------------------------------------------------------------------
 // OSK — render
 // ---------------------------------------------------------------------------
-void draw_osk(void) {
-    const int PAD    = 8;
-    const int BORDER = 2;
+// The input field shows tabs as spaces up to the next tab stop; the buffer
+// itself is never changed.  The measuring is in osk_field.c.
+#define OSK_TEXT_LEN 256    // size of osk.buf, including the NUL
+typedef char osk_text_len_matches_buf[(OSK_TEXT_LEN == sizeof(((OSKState *)0)->buf)) ? 1 : -1];
 
-    // ── Geometry ─────────────────────────────────────────────────────────────
-    // Derive the dialog width FROM the key grid, not the other way round.
-    // This keeps the box tight — no wasted space left/right of the keys.
-    // Keys are sized against a comfortable fraction of screen width first.
-    int cw_key = ((cfg.screen_w - 100 - PAD * 2) / OSK_COLS) * 82 / 100;
-    int ch         = cw_key;               // HEIGHT == WIDTH → perfect squares
-    int grid_px_w  = cw_key * OSK_COLS;    // total key-grid pixel width
+// Derived render data, kept between frames so that a frame does no measuring
+// and no recomputing of what has not changed.  Static and main-thread only
+// (draw_osk is the only user); each cache holds the key it was made for and is
+// rebuilt when the key differs.  None of it owns memory.
+static struct {                       // layout: screen size, footer, keys shown
+    bool        valid;
+    int         w, h, footer_h;
+    OskLayout   l;
+} layout_cache;
 
-    // Dialog content width equals the grid; box = grid + side padding.
-    int cw   = grid_px_w;
-    int dw   = cw + PAD * 2;
-    int dx   = (cfg.screen_w - dw) / 2;
+static struct {                       // palette: theme bytes and insert mode
+    bool        valid;
+    Theme       theme;
+    bool        insert;
+    OskPalette  p;
+} palette_cache;
 
-    int th  = cfg.font_size_header + 2; // title text height (compact)
-    int fh  = cfg.font_size_list   + 8; // input field height
-    int ach = ch;                        // action row — same height as key rows
+// Text widths: fonts, OSK session, key size.  Strings and fonts only change
+// between sessions (language, font and rotation changes need Settings, which
+// closes the OSK).
+static struct {
+    bool        valid;
+    TTF_Font   *f_field, *f_title;    // keys only, never dereferenced here
+    unsigned    gen, session;
+    int         kw;
+    int         act[OSK_ACT_COLS];   // TAB, SPACE, ENTER in the field font
+    int         layer[OSK_LAYER_COUNT];   // tab texts, title font
+    int         state[2];             // badge text: [0] OVR, [1] INS, title font
+    int         title_w;              // the title for this session's purpose
+    int         reserve_w;            // widest count text ("254/254"), title font
+} width_cache;
 
-    // Total dialog height — keyboard section is conditional
-    int kb_h = 0;
-    if (osk.kb_visible)
-        kb_h = OSK_CHAR_ROWS * ch + ach;
+// The text field's derived data: where the caret is, how wide the character
+// under it is, where each run of text between tabs starts, and the count text.
+// Rebuilt only when the buffer, the caret, the fonts or the session change, so
+// a frame in which nothing changed measures nothing.  Keyed on a copy of the
+// buffer.  The measuring itself is osk_field_measure().  Up to 128 tab runs
+// are kept: the entry points can load up to 255 bytes, which alternate tab and
+// letter give 128 runs.
+static struct {
+    bool            valid;
+    TTF_Font       *f_field, *f_title;    // keys only, never dereferenced here
+    unsigned        gen, session;
+    int             field_px;
+    char            buf[OSK_TEXT_LEN];
+    int             len, cursor;          // as given (the metrics hold the snapped cursor)
+    OskFieldMetrics m;
+    char            count[16];            // "len/OSK_MAX_LEN"
+    int             count_w;
+} field_cache;
 
-    int dh = PAD + th + PAD + fh + PAD + kb_h + PAD;
+static int text_w(TTF_Font *f, const char *s) {
+    int w = 0;
+    if (f && TTF_SizeUTF8(f, s, &w, NULL) != 0) w = 0;   // unmeasurable: 0, still drawn
+    return w;
+}
 
-    // ── Bottom-aligned: sit just above the explorer footer bar ───────────────
-    int explorer_foot_h = cfg.font_size_footer + 16;
-    int dy = cfg.screen_h - explorer_foot_h - dh - 2;
+// OskMeasureFn over a TTF font: the n bytes are copied to a terminated string
+// (SDL_ttf needs one), measured as UTF-8, as drawing renders UTF-8
+static int measure_utf8(void *user, const char *s, int n) {
+    char tmp[OSK_TEXT_LEN + 1];
+    if (n <= 0 || n > OSK_TEXT_LEN) return 0;
+    memcpy(tmp, s, (size_t)n);
+    tmp[n] = '\0';
+    return text_w((TTF_Font *)user, tmp);
+}
 
-    // ── Darkening backdrop ───────────────────────────────────────────────────
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 160);
-    SDL_Rect scr = {0, 0, cfg.screen_w, cfg.screen_h};
-    SDL_RenderFillRect(renderer, &scr);
+// Refresh field_cache if anything it depends on changed.  Measures with
+// TTF_SizeUTF8, as drawing renders UTF-8.  The cursor stays a byte offset (a
+// known issue with multi-byte characters).
+static void field_cache_update(const OSKState *osk, TTF_Font *f_field, TTF_Font *f_title, int field_px) {
+    int len = SDL_clamp(osk->len, 0, OSK_TEXT_LEN - 1);
+    int cursor = SDL_clamp(osk->cursor, 0, len);
+    unsigned gen = fonts_osk_generation();
+    if (field_cache.valid && field_cache.f_field == f_field && field_cache.f_title == f_title &&
+        field_cache.gen == gen && field_cache.session == osk_session && field_cache.field_px == field_px &&
+        field_cache.len == len && field_cache.cursor == cursor &&
+        memcmp(field_cache.buf, osk->buf, (size_t)len + 1) == 0)
+        return;
 
-    // ── Dialog body ──────────────────────────────────────────────────────────
-    SDL_SetRenderDrawColor(renderer, cfg.theme.menu_bg.r, cfg.theme.menu_bg.g,
-                           cfg.theme.menu_bg.b, cfg.theme.menu_bg.a);
-    SDL_Rect dlg = {dx, dy, dw, dh};
-    SDL_RenderFillRect(renderer, &dlg);
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+    field_cache.f_field = f_field; field_cache.f_title = f_title;
+    field_cache.gen = gen; field_cache.session = osk_session; field_cache.field_px = field_px;
+    memcpy(field_cache.buf, osk->buf, (size_t)len);
+    field_cache.buf[len] = '\0';
+    field_cache.len = len; field_cache.cursor = cursor;
 
-    SDL_SetRenderDrawColor(renderer, cfg.theme.menu_border.r, cfg.theme.menu_border.g,
-                           cfg.theme.menu_border.b, 255);
-    for (int i = 0; i < BORDER; i++) {
-        SDL_Rect b = {dx+i, dy+i, dw-2*i, dh-2*i};
-        SDL_RenderDrawRect(renderer, &b);
-    }
+    // A NULL font measures as 0 everywhere; the text is then drawn at x 0
+    osk_field_measure(field_cache.buf, len, cursor, field_px / 2 + 2, measure_utf8, f_field, &field_cache.m);
 
-    int cx = dx + PAD;
-    int y  = dy + PAD;
+    snprintf(field_cache.count, sizeof(field_cache.count), "%d/%d", len, OSK_MAX_LEN);
+    field_cache.count_w = text_w(f_title, field_cache.count);
+    field_cache.valid = true;
+}
 
-    // ── Title bar ─────────────────────────────────────────────────────────────
-    {
-        int bar_h = PAD + th + PAD / 2;
-        SDL_SetRenderDrawColor(renderer, cfg.theme.header_bg.r, cfg.theme.header_bg.g,
-                               cfg.theme.header_bg.b, 255);
-        SDL_Rect tb = {dx + BORDER, dy + BORDER, dw - 2*BORDER, bar_h};
-        SDL_RenderFillRect(renderer, &tb);
-    }
+static int text_h(TTF_Font *f) {
+    return f ? TTF_FontHeight(f) : 0;
+}
 
-    // Title label — changes with OSK purpose
-    const char *title_lbl =
-        (osk_purpose == OSK_FOR_RENAME)       ? tr("OSK_Title_Rename")    :
-        (osk_purpose == OSK_FOR_NEW_FILE)     ? tr("OSK_Title_NewFile")   :
-        (osk_purpose == OSK_FOR_NEW_DIR)      ? tr("OSK_Title_NewFolder") :
-        (osk_purpose == OSK_FOR_SETTINGS_PATH)? tr("OSK_Title_Settings")  :
-        (osk_purpose == OSK_FOR_TV_SEARCH)    ? tr("OSK_Title_Search")    :
-                                                tr("OSK_Title_EditLine");
-    draw_txt(font_header, title_lbl, cx, y, cfg.theme.text);
+// Draw text centred in box (horizontally by its measured width w)
+static void draw_label_centred(TTF_Font *f, const char *s, int w, const SDL_Rect *box, SDL_Color col) {
+    draw_txt(f, s, box->x + (box->w - w) / 2, box->y + (box->h - text_h(f)) / 2, col);
+}
 
-    // Right side of title: layer indicator + INS/OVR badge
-    {
-        const char *layer_lbl = tr(osk_layer_labels[osk.layer]);
-        const char *mode_tag  = osk.insert_mode ? tr("OSK_Mode_Insert") : tr("OSK_Mode_Overwrite");
-        SDL_Color   mode_col  = osk.insert_mode
-            ? cfg.theme.link
-            : cfg.theme.marked;
-        int lw = 0, mw = 0;
-        if (font_header) {
-            TTF_SizeText(font_header, layer_lbl, &lw, NULL);
-            TTF_SizeText(font_header, mode_tag,  &mw, NULL);
+// The same, but a label wider than its rect (a squeezed title row) is clipped
+// to the rect so it cannot spill over its neighbours; the clip goes back to
+// restore afterwards.
+static void draw_label_in(SDL_Renderer *rend, const SDL_Rect *restore, TTF_Font *f, const char *s, int w,
+                          const SDL_Rect *box, SDL_Color col) {
+    if (w <= box->w) { draw_label_centred(f, s, w, box, col); return; }
+    SDL_RenderSetClipRect(rend, box);
+    draw_label_centred(f, s, w, box, col);
+    SDL_RenderSetClipRect(rend, restore);
+}
+
+// The layout for the current screen, footer and keys shown, from the cache.
+// The "too small" message is logged once per screen size and footer height.
+static const OskLayout *osk_current_layout(AppContext *ctx) {
+    static int logged_w = -1, logged_h = -1, logged_footer = -1;
+    const bool keys = ctx->input.osk.kb_visible;
+    int footer_h = ui_footer_bar_h(ctx);
+    if (!layout_cache.valid || layout_cache.w != ctx->render.view_w || layout_cache.h != ctx->render.view_h ||
+        layout_cache.footer_h != footer_h || layout_cache.l.keys_shown != keys) {
+        osk_layout_compute(ctx->render.view_w, ctx->render.view_h, footer_h, keys, &layout_cache.l);
+        layout_cache.w = ctx->render.view_w; layout_cache.h = ctx->render.view_h; layout_cache.footer_h = footer_h;
+        layout_cache.valid = true;
+        if (!layout_cache.l.fits && (logged_w != ctx->render.view_w || logged_h != ctx->render.view_h ||
+                                     logged_footer != footer_h)) {
+            logged_w = ctx->render.view_w; logged_h = ctx->render.view_h; logged_footer = footer_h;
+            vtree_log("OSK: %dx%d is too small for the keyboard, drawing it clipped\n",
+                      ctx->render.view_w, ctx->render.view_h);
         }
-        int right = dx + dw - PAD;
-        draw_txt(font_header, mode_tag,   right - mw,          y, mode_col);
-        draw_txt(font_header, layer_lbl,  right - mw - 8 - lw, y, cfg.theme.text_disabled);
     }
-    y += th + PAD;
+    return &layout_cache.l;
+}
 
-    // ── Input field ───────────────────────────────────────────────────────────
-    SDL_SetRenderDrawColor(renderer, cfg.theme.alt_bg.r, cfg.theme.alt_bg.g,
-                           cfg.theme.alt_bg.b, 255);
-    SDL_Rect field = {cx, y, cw, fh};
-    SDL_RenderFillRect(renderer, &field);
-    SDL_SetRenderDrawColor(renderer, cfg.theme.menu_border.r, cfg.theme.menu_border.g,
-                           cfg.theme.menu_border.b, 255);
-    SDL_RenderDrawRect(renderer, &field);
+// The title text for what the keyboard is being used for
+static const char *osk_title_text(const AppContext *ctx) {
+    switch (ctx->input.osk_purpose) {
+    case OSK_FOR_RENAME:        return tr("OSK_Title_Rename");
+    case OSK_FOR_NEW_FILE:      return tr("OSK_Title_NewFile");
+    case OSK_FOR_NEW_DIR:       return tr("OSK_Title_NewFolder");
+    case OSK_FOR_SETTINGS_PATH: return tr("OSK_Title_Settings");
+    case OSK_FOR_TV_SEARCH:     return tr("OSK_Title_Search");
+    default:                    return tr("OSK_Title_EditLine");
+    }
+}
 
-    int text_left = cx + 6;
-    int text_top  = y + (fh - cfg.font_size_list) / 2;
+// Open or resize the keyboard's fonts for the coming frame.  The main loop
+// calls this before anything is drawn: changing the fonts drops the text cache
+// and the character textures, which must not happen between queued draws.
+void osk_prepare(AppContext *ctx) {
+    const OskLayout *L = osk_current_layout(ctx);
+    const int px[OSK_FONT_COUNT] = {
+        [OSK_FONT_KEY] = L->key_px, [OSK_FONT_KEY_SEL] = L->key_sel_px,
+        [OSK_FONT_FIELD] = L->field_px, [OSK_FONT_TITLE] = L->title_px
+    };
+    fonts_osk_ensure(ctx, px);
+}
 
-    if (font_list) {
-        SDL_Rect clip_r = {cx + 1, y + 1, cw - 2, fh - 2};
-        int field_inner_w = cw - 2;
+void draw_osk(AppContext *ctx) {
+    SDL_Renderer *rend = ctx->render.renderer;
+    const AppConfig *cfg = &ctx->config.cfg;
+    const OSKState *osk = &ctx->input.osk;
+    const bool keys = osk->kb_visible;
 
-        // Measure caret pixel position from text start (pre-scroll)
-        int caret_raw = 0;
-        if (osk.cursor > 0) {
-            char prefix[256];
-            int plen = SDL_min(osk.cursor, 255);
-            memcpy(prefix, osk.buf, plen);
-            prefix[plen] = '\0';
-            TTF_SizeText(font_list, prefix, &caret_raw, NULL);
+    // ── Layout and palette (cached) ──────────────────────────────────────────
+    const OskLayout *L = osk_current_layout(ctx);
+
+    if (!palette_cache.valid || palette_cache.insert != osk->insert_mode ||
+        memcmp(&palette_cache.theme, &cfg->theme, sizeof(Theme)) != 0) {
+        osk_palette(&cfg->theme, osk->insert_mode, &palette_cache.p);
+        palette_cache.theme = cfg->theme;
+        palette_cache.insert = osk->insert_mode;
+        palette_cache.valid = true;
+    }
+    const OskPalette *P = &palette_cache.p;
+
+    // ── Fonts: whatever osk_prepare() left open, or today's fixed ones if the
+    // keyboard's would not open (or no prepare ran).  Nothing is opened or
+    // closed here, so no texture is dropped in mid-frame.
+    bool own = true;
+    for (int i = 0; i < OSK_FONT_COUNT; i++)
+        if (!ctx->render.font_osk[i]) own = false;
+    TTF_Font *f_key   = own ? ctx->render.font_osk[OSK_FONT_KEY]     : ctx->render.font_menu;
+    TTF_Font *f_sel   = own ? ctx->render.font_osk[OSK_FONT_KEY_SEL] : ctx->render.font_menu;
+    TTF_Font *f_field = own ? ctx->render.font_osk[OSK_FONT_FIELD]   : ctx->render.font_list;
+    TTF_Font *f_title = own ? ctx->render.font_osk[OSK_FONT_TITLE]   : ctx->render.font_header;
+
+    // ── Text widths (cached) ─────────────────────────────────────────────────
+    if (!width_cache.valid || width_cache.gen != fonts_osk_generation() ||
+        width_cache.f_field != f_field || width_cache.f_title != f_title ||
+        width_cache.session != osk_session || width_cache.kw != L->kw) {
+        width_cache.f_field = f_field;
+        width_cache.f_title = f_title;
+        for (int i = 0; i < OSK_ACT_COLS; i++) width_cache.act[i] = text_w(f_field, tr(osk_act_labels[i]));
+        for (int i = 0; i < OSK_LAYER_COUNT; i++) width_cache.layer[i] = text_w(f_title, tr(osk_layer_labels[i]));
+        width_cache.state[0] = text_w(f_title, tr("OSK_StateOvr"));
+        width_cache.state[1] = text_w(f_title, tr("OSK_StateIns"));
+        width_cache.title_w = text_w(f_title, osk_title_text(ctx));
+        char widest[16];
+        snprintf(widest, sizeof(widest), "%d/%d", OSK_MAX_LEN, OSK_MAX_LEN);
+        width_cache.reserve_w = text_w(f_title, widest);
+        width_cache.gen = fonts_osk_generation();
+        width_cache.session = osk_session;
+        width_cache.kw = L->kw;
+        width_cache.valid = true;
+    }
+
+    // ── Darkening backdrop, then the box ─────────────────────────────────────
+    SDL_SetRenderDrawBlendMode(rend, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(rend, 0, 0, 0, 160);
+    SDL_Rect scr = {0, 0, ctx->render.view_w, ctx->render.view_h};
+    SDL_RenderFillRect(rend, &scr);
+    ui_fill_round_rect(ctx, &L->box, L->box_radius, P->box_fill);
+    SDL_SetRenderDrawBlendMode(rend, SDL_BLENDMODE_NONE);
+    ui_stroke_round_rect(ctx, &L->box, L->box_radius, OSK_BOX_BORDER, P->box_edge);
+    SDL_RenderSetClipRect(rend, &L->box);
+
+    // ── Title row ────────────────────────────────────────────────────────────
+    // Title on the left; on the right the layer tabs (the current one outlined)
+    // and the INS/OVR badge.  osk_title_fit decides what fits.
+    {
+        const int ins = osk->insert_mode ? 1 : 0;
+        OskTitleFit fit;
+        osk_title_fit(&L->title_row, L->title_h, width_cache.title_w, width_cache.layer,
+                      width_cache.state[ins], (int)osk->layer, &fit);
+        int ty = L->title_row.y + (L->title_row.h - text_h(f_title)) / 2;
+
+        if (fit.title.w > 0) {
+            const char *title_lbl = osk_title_text(ctx);
+            if (fit.title_clipped)     // ellipsised; measures, but only while it does not fit
+                draw_txt_clipped(f_title, title_lbl, fit.title.x, ty, fit.title.w, P->dim_text);
+            else
+                draw_txt(f_title, title_lbl, fit.title.x, ty, P->dim_text);
         }
 
-        // Keep caret visible: scroll right if caret past right edge, left if past left
-        if (caret_raw - osk.scroll_x > field_inner_w - 8)
-            osk.scroll_x = caret_raw - (field_inner_w - 8);
-        if (caret_raw - osk.scroll_x < 0)
-            osk.scroll_x = caret_raw;
+        if (P->badge_filled)       // overwrite: filled; insert: quiet outline
+            ui_fill_round_rect(ctx, &fit.badge, L->tab_radius, P->badge_fill);
+        else
+            ui_stroke_round_rect(ctx, &fit.badge, L->tab_radius, L->tab_border, P->badge_outline);
+        draw_label_in(rend, &L->box, f_title, ins ? tr("OSK_StateIns") : tr("OSK_StateOvr"),
+                      width_cache.state[ins], &fit.badge, P->badge_label);
 
-        SDL_RenderSetClipRect(renderer, &clip_r);
-        int draw_x = text_left - osk.scroll_x;
-        if (osk.len > 0)
-            draw_txt(font_list, osk.buf, draw_x, text_top, cfg.theme.text);
+        for (int i = 0; i < OSK_LAYER_COUNT; i++) {
+            if (!fit.tab_shown[i]) continue;
+            bool cur = i == (int)osk->layer;
+            if (cur) ui_stroke_round_rect(ctx, &fit.tab[i], L->tab_radius, L->tab_border, P->tab_outline);
+            draw_label_in(rend, &L->box, f_title, tr(osk_layer_labels[i]), width_cache.layer[i], &fit.tab[i],
+                          cur ? P->label : P->dim_text);
+        }
+    }
 
-        int caret_px = draw_x + caret_raw;
+    // ── Input field ──────────────────────────────────────────────────────────
+    const SDL_Rect *field = &L->field;
+    SDL_SetRenderDrawColor(rend, P->field_fill.r, P->field_fill.g, P->field_fill.b, 255);
+    SDL_RenderFillRect(rend, field);
+    {
+        SDL_Color edge = P->field_edge;
+        edge.a = 255;
+        ui_draw_border(ctx, field, ui_len(ctx, 1), edge);
+    }
 
-        // Draw caret — blinking thin line (INSERT) or block underline (OVERWRITE)
-        if ((glyph_frame / 30) % 2 == 0) {
-            SDL_SetRenderDrawColor(renderer, cfg.theme.text.r, cfg.theme.text.g, cfg.theme.text.b, 255);
-            if (osk.insert_mode) {
-                SDL_Rect cur = {caret_px, y + 3, 2, fh - 6};
-                SDL_RenderFillRect(renderer, &cur);
-            } else {
-                int char_w = cfg.font_size_list / 2 + 2;
-                if (osk.cursor < osk.len && font_list) {
-                    char ch_str[3] = { osk.buf[osk.cursor], '\0', '\0' };
-                    TTF_SizeText(font_list, ch_str, &char_w, NULL);
-                }
-                SDL_Rect cur = {caret_px, y + fh - 5, char_w, 3};
-                SDL_RenderFillRect(renderer, &cur);
+    if (f_field) {
+        field_cache_update(osk, f_field, f_title, L->field_px);
+        const int inset = field->h / 5;
+        const int text_left = field->x + inset;
+        const int text_top  = field->y + (field->h - text_h(f_field)) / 2;
+
+        // The count (len/OSK_MAX_LEN) on the right, if its reserve takes at most a
+        // third of the field; the text then stops short of it
+        const bool show_count = f_title && osk_field_count_fits(width_cache.reserve_w, inset, field->w);
+        const int reserve = show_count ? osk_field_count_reserve(width_cache.reserve_w, inset) : 0;
+        const int inner_w = field->w - 2 - reserve;
+        SDL_Rect clip_r = {field->x + 1, field->y + 1, inner_w, field->h - 2};
+
+        // Keep the caret visible: scroll right if it is within margin of the right
+        // edge, left if it is before the start
+        const OskFieldMetrics *fm = &field_cache.m;
+        const int margin = osk_field_margin(L->field_px, osk->insert_mode, fm->char_w, L->caret_thick);
+        const int caret_raw = fm->caret_raw;
+        ctx->input.osk.scroll_x = osk_field_scroll(osk->scroll_x, caret_raw, inner_w, inset, margin);
+
+        SDL_RenderSetClipRect(rend, &clip_r);
+        const int draw_x = text_left - ctx->input.osk.scroll_x;
+        if (fm->tabbed) {
+            for (int k = 0; k < fm->nruns; k++) {
+                const OskRun *r = &fm->runs[k];
+                int rx = draw_x + r->x;
+                if (rx + r->w < clip_r.x || rx > clip_r.x + clip_r.w) continue;   // not in view
+                char run[OSK_TEXT_LEN];
+                memcpy(run, field_cache.buf + r->start, (size_t)r->len);
+                run[r->len] = '\0';
+                draw_txt(f_field, run, rx, text_top, P->field_text);
             }
+        } else if (field_cache.len > 0) {
+            draw_txt(f_field, field_cache.buf, draw_x, text_top, P->field_text);
         }
-        SDL_RenderSetClipRect(renderer, NULL);
+
+        // Caret: blinking bar (insert) or underline as wide as the character under
+        // it (overwrite)
+        if ((render_frame_count() / 30) % 2 == 0) {
+            const int vpad = SDL_max(2, field->h / 8);
+            const int caret_px = draw_x + caret_raw;
+            SDL_SetRenderDrawColor(rend, P->field_text.r, P->field_text.g, P->field_text.b, 255);
+            SDL_Rect cur;
+            if (osk->insert_mode) {
+                cur.x = caret_px; cur.y = field->y + vpad; cur.w = L->caret_thick; cur.h = field->h - 2 * vpad;
+            } else {
+                cur.x = caret_px; cur.y = field->y + field->h - vpad - L->caret_thick;
+                cur.w = fm->char_w; cur.h = L->caret_thick;
+            }
+            SDL_RenderFillRect(rend, &cur);
+        }
+
+        if (show_count) {
+            SDL_Rect whole = {field->x + 1, field->y + 1, field->w - 2, field->h - 2};
+            SDL_RenderSetClipRect(rend, &whole);
+            draw_txt(f_title, field_cache.count, field->x + field->w - inset - field_cache.count_w,
+                     field->y + (field->h - text_h(f_title)) / 2, P->dim_text);
+        }
+        SDL_RenderSetClipRect(rend, &L->box);
     }
-    y += fh + PAD;
 
-    // ── Keyboard section (only when visible) ──────────────────────────────────
-    if (osk.kb_visible) {
+    // ── Keyboard section (only when visible) ─────────────────────────────────
+    if (keys) {
+        const bool sel_char = osk->row < OSK_CHAR_ROWS;
 
-        // ── Character grid — SQUARE keys ─────────────────────────────────────
-        int grid_h = OSK_CHAR_ROWS * ch;
-        int grid_y = y;
-
-        // Grid fill
-        SDL_SetRenderDrawColor(renderer, cfg.theme.bg.r, cfg.theme.bg.g, cfg.theme.bg.b, 255);
-        SDL_Rect grid_area = {cx, grid_y, grid_px_w, grid_h};
-        SDL_RenderFillRect(renderer, &grid_area);
-
-        // Row 0 tint (visual separator from the letter rows below)
-        SDL_SetRenderDrawColor(renderer, cfg.theme.alt_bg.r, cfg.theme.alt_bg.g,
-                               cfg.theme.alt_bg.b, 255);
-        SDL_Rect row0_bg = {cx, grid_y, grid_px_w, ch};
-        SDL_RenderFillRect(renderer, &row0_bg);
-
-        // Grid lines — vertical
-        SDL_SetRenderDrawColor(renderer, cfg.theme.text_disabled.r, cfg.theme.text_disabled.g,
-                               cfg.theme.text_disabled.b, 255);
-        for (int c = 1; c < OSK_COLS; c++) {
-            int gx = cx + c * cw_key;
-            SDL_RenderDrawLine(renderer, gx, grid_y, gx, grid_y + grid_h);
-        }
-        // Grid lines — horizontal (extra separator below row 0)
-        for (int r = 1; r < OSK_CHAR_ROWS; r++) {
-            int gy = grid_y + r * ch;
-            SDL_RenderDrawLine(renderer, cx, gy, cx + grid_px_w, gy);
-            if (r == 1)
-                SDL_RenderDrawLine(renderer, cx, gy + 1, cx + grid_px_w, gy + 1);
-        }
-        SDL_RenderDrawRect(renderer, &grid_area);
-
-        // Selected key highlight
-        if (osk.row < OSK_CHAR_ROWS) {
-            int kx = cx + osk.col * cw_key;
-            int ky = grid_y + osk.row * ch;
-            SDL_SetRenderDrawColor(renderer, cfg.theme.highlight_bg.r, cfg.theme.highlight_bg.g,
-                                   cfg.theme.highlight_bg.b, 255);
-            SDL_Rect hi = {kx + 1, ky + 1, cw_key - 1, ch - 1};
-            SDL_RenderFillRect(renderer, &hi);
-        }
-
-        // Key labels — centred inside the square cell
+        // Caps and labels; the selected key is drawn last, over its neighbours
         for (int r = 0; r < OSK_CHAR_ROWS; r++) {
             for (int c = 0; c < OSK_COLS; c++) {
-                char key[2] = { osk_keys[osk.layer][r][c], '\0' };
-                if (!key[0]) continue;
-                bool sel = (osk.row == r && osk.col == c);
-                int tw = 0, th_k = 0;
-                if (font_menu) TTF_SizeText(font_menu, key, &tw, &th_k);
-                int kx = cx + c * cw_key + (cw_key - tw) / 2;
-                int ky = grid_y + r * ch  + (ch - th_k) / 2;
-                draw_txt(font_menu, key, kx, ky, sel ? cfg.theme.highlight_text : cfg.theme.text);
+                if (osk->row == r && osk->col == c) continue;
+                char ch = osk_keys[osk->layer][r][c];
+                if (!ch) continue;
+                SDL_Rect cap = osk_layout_cap(L, r, c);
+                ui_fill_round_rect(ctx, &cap, osk_layout_cap_radius(&cap), P->cap);
+                // The digits are dimmed wherever they are (top row, or bottom row in !@#)
+                draw_char_centred(f_key, ch, &cap, (ch >= '0' && ch <= '9') ? P->dim_label : P->label);
             }
         }
-        y = grid_y + grid_h;
 
-        // ── Action row (TAB | SPACE | ENTER) — same height as key rows ────────
-        // TAB and ENTER are equal width (2 key cells each); SPACE fills the rest.
-        int aw_tab   = cw_key * 2;
-        int aw_enter = cw_key * 2;
-        int aw_space = grid_px_w - aw_tab - aw_enter;
-        int act_x[OSK_ACT_COUNT] = { cx,           cx + aw_tab,           cx + aw_tab + aw_space };
-        int act_w[OSK_ACT_COUNT] = { aw_tab,        aw_space,               aw_enter              };
-
-        for (int c = 0; c < OSK_ACT_COUNT; c++) {
-            bool sel = (osk.row == OSK_CHAR_ROWS && osk.col == c);
-            SDL_SetRenderDrawColor(renderer,
-                sel ? cfg.theme.highlight_bg.r : cfg.theme.bg.r,
-                sel ? cfg.theme.highlight_bg.g : cfg.theme.bg.g,
-                sel ? cfg.theme.highlight_bg.b : cfg.theme.bg.b, 255);
-            SDL_Rect ar = {act_x[c] + 1, y + 1, act_w[c] - 2, ach - 2};
-            SDL_RenderFillRect(renderer, &ar);
-            SDL_SetRenderDrawColor(renderer, cfg.theme.text_disabled.r, cfg.theme.text_disabled.g,
-                                   cfg.theme.text_disabled.b, 255);
-            SDL_RenderDrawRect(renderer, &ar);
-            int lw = 0;
-            const char *act_lbl = tr(osk_act_labels[c]);
-            if (font_menu) TTF_SizeText(font_menu, act_lbl, &lw, NULL);
-            int lx = act_x[c] + (act_w[c] - lw) / 2;
-            int ly = y + (ach - cfg.font_size_menu) / 2;
-            SDL_Color lc = sel ? cfg.theme.highlight_text
-                        : (c == OSK_ACT_SPACE ? cfg.theme.text_disabled : cfg.theme.text);
-            draw_txt(font_menu, act_lbl, lx, ly, lc);
+        // Action row: TAB | SPACE (dimmer cap and label) | ENTER
+        for (int c = 0; c < OSK_ACT_COLS; c++) {
+            if (osk->row == OSK_CHAR_ROWS && osk->col == c) continue;
+            SDL_Rect cap = osk_layout_cap(L, OSK_CHAR_ROWS, c);
+            bool space = c == OSK_ACT_SPACE;
+            ui_fill_round_rect(ctx, &cap, osk_layout_cap_radius(&cap), space ? P->cap_space : P->cap);
+            draw_label_centred(f_field, tr(osk_act_labels[c]), width_cache.act[c], &cap,
+                               space ? P->dim_label : P->label);
         }
+
+        // Selected key: grown, highlighted, outlined
+        SDL_Rect cap = osk_layout_cap(L, osk->row, osk->col);
+        SDL_Rect sel = osk_layout_sel(L, osk->row, osk->col);
+        int sel_r = osk_layout_cap_radius(&cap) + OSK_SEL_RADIUS_ADD;
+        ui_fill_round_rect(ctx, &sel, sel_r, P->sel_fill);
+        ui_stroke_round_rect(ctx, &sel, sel_r, L->pop, P->sel_outline);
+        if (sel_char)
+            draw_char_centred(f_sel, osk_keys[osk->layer][osk->row][osk->col], &sel, P->sel_label);
+        else
+            draw_label_centred(f_field, tr(osk_act_labels[osk->col]), width_cache.act[osk->col],
+                               &sel, P->sel_label);
     }
+    SDL_RenderSetClipRect(rend, NULL);
 
     // ── Global footer — overwrite with OSK hint ───────────────────────────────
-    int gfoot_h = cfg.font_size_footer + 16;
-    int gfoot_y = cfg.screen_h - gfoot_h;
-    SDL_SetRenderDrawColor(renderer, cfg.theme.header_bg.r, cfg.theme.header_bg.g,
-                           cfg.theme.header_bg.b, 255);
-    SDL_Rect gfr = {0, gfoot_y, cfg.screen_w, gfoot_h};
-    SDL_RenderFillRect(renderer, &gfr);
-
-    char hint[256];
-    const char *ins_state = osk.insert_mode ? tr("OSK_StateIns") : tr("OSK_StateOvr");
-    if (osk.kb_visible)
-        snprintf(hint, sizeof(hint), tr("OSK_HintVisible"),
-                 btn_label(cfg.osk_k_bksp),
-                 btn_label(cfg.osk_k_shift),
-                 btn_label(cfg.osk_k_toggle),
-                 btn_label(cfg.osk_k_ins),
-                 ins_state);
-    else
-        snprintf(hint, sizeof(hint), tr("OSK_HintHidden"),
-                 btn_label(cfg.osk_k_bksp),
-                 btn_label(cfg.osk_k_toggle),
-                 btn_label(cfg.osk_k_ins),
-                 ins_state,
-                 btn_label(cfg.osk_k_type));
-    draw_txt_clipped(font_footer, hint, 12, gfoot_y + (gfoot_h - cfg.font_size_footer) / 2,
-             cfg.screen_w - 24, cfg.theme.text);
+    // Hint markup (hint_markup.h): the tokens are the configured OSK buttons the handler reads (osk_handle_button),
+    // and L1/R1 for the caret, which that handler reads as fixed buttons.  The Hide/Show button is always kept;
+    // [A] OK (the type button) is shown only while the keys are hidden, the only time it confirms
+    const bool grid_shown = ctx->input.osk.kb_visible;
+    const HintSpec hs = { tr(grid_shown ? "Hint_Osk_Keys" : "Hint_Osk_Hidden"), NULL,
+                          { grid_shown ? HINT_PROT_OSK_KEYS : HINT_PROT_OSK_HIDDEN, false, false }, false };
+    ui_draw_footer_hints(ctx, &hs, ui_len(ctx, 12), ctx->render.view_w, ctx->render.view_h, 0);
 }
