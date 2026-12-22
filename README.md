@@ -10,7 +10,7 @@ A gamepad-driven file manager for MustardOS handhelds (AArch64), written in C wi
 - **Information:** file, folder and selection details, and disk usage with folder sizes
 - **Scripts:** optionally run `.sh` files
 - **Appearance:** themes, custom fonts, adjustable font sizes, screen rotation and interface sounds
-- **Languages:** English, Polish, Spanish and Vietnamese
+- **Languages:** English, Dutch, Polish, Spanish and Vietnamese
 - **Controls:** remappable buttons, an on-screen keyboard, and a keyboard mode for desktop use
 
 ## Controls
