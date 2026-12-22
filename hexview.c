@@ -38,6 +38,7 @@
 #include "hexview.h"
 #include "dialogs.h"
 #include "fileop.h"
+#include "fonts.h"
 #include "keyboard.h"
 #include "lang.h"
 #include "render.h"
@@ -124,8 +125,9 @@ typedef struct {
 static HexViewState hv;
 
 // ---------------------------------------------------------------------------
-// Auto-sized font — opened in hexview_open() to best fill the screen width.
-// hv_font == NULL means font_hex (the global fallback) is used instead.
+// The bundled fixed-width font (fonts_fixed_path), whatever font is selected,
+// opened in hexview_open() at the size that best fills the screen width.
+// hv_font == NULL (it would not open) means font_hex is used instead.
 // ---------------------------------------------------------------------------
 static TTF_Font *hv_font    = NULL;
 static int       hv_font_pt = 0;
@@ -157,12 +159,13 @@ static void hv_autofit(AppContext *ctx) {
         TTF_CloseFont(hv_font); hv_font = NULL; hv_font_pt = 0;
         destroy_glyph_cache();            // cached glyphs may be keyed on the closed handle
     }
-    if (!ctx->render.font_path[0]) return;
+    char path[MAX_PATH];
+    if (!fonts_fixed_path(ctx, path, sizeof(path))) return;
 
     int lo = 6, hi = ctx->render.ui.font_max > lo ? ctx->render.ui.font_max : 72, best_pt = -1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
-        TTF_Font *tf = TTF_OpenFont(ctx->render.font_path, mid);
+        TTF_Font *tf = TTF_OpenFont(path, mid);
         if (!tf) { hi = mid - 1; continue; }
 
         // Temporarily install the test font so hv_row_width() measures it
@@ -174,12 +177,13 @@ static void hv_autofit(AppContext *ctx) {
         else                       { hi = mid - 1;                 }
     }
 
-    if (best_pt > 0 && best_pt != ctx->render.ui.font_px[UI_FONT_HEX]) {
-        hv_font    = TTF_OpenFont(ctx->render.font_path, best_pt);
-        hv_font_pt = best_pt;   // NULL open silently falls back to font_hex
-    }
+    // Opened even at the configured size: font_hex is the selected font, not this one
+    const int use_pt = best_pt > 0 ? best_pt : ctx->render.ui.font_px[UI_FONT_HEX];
+    hv_font = TTF_OpenFont(path, use_pt);
+    hv_font_pt = hv_font ? use_pt : 0;
+    if (!hv_font) vtree_log("[hexview] font load FAILED: %s: %s\n", path, TTF_GetError());
     vtree_log("[hexview] auto-fit: configured=%dpt  best-fit=%dpt  using=%dpt\n",
-              ctx->render.ui.font_px[UI_FONT_HEX], best_pt > 0 ? best_pt : ctx->render.ui.font_px[UI_FONT_HEX],
+              ctx->render.ui.font_px[UI_FONT_HEX], use_pt,
               hv_font ? hv_font_pt : ctx->render.ui.font_px[UI_FONT_HEX]);
 }
 
@@ -249,8 +253,7 @@ static void hv_clamp_scroll(AppContext *ctx) {
 // Public API
 // ---------------------------------------------------------------------------
 void hexview_open(AppContext *ctx, const char *path) {
-    if (hv.data) { free(hv.data); hv.data = NULL; }
-    memset(&hv, 0, sizeof(hv));
+    hexview_close(ctx);
     copy_str(hv.path, path, sizeof(hv.path));
     hv.mode     = HVM_READ;
     hv.top_row  = 0;
@@ -289,12 +292,19 @@ void hexview_open(AppContext *ctx, const char *path) {
 
 void hexview_close(AppContext *ctx) {
     (void)ctx;
-    if (hv.data) { free(hv.data); hv.data = NULL; }
-    hv.size = 0;
+    free(hv.data);
+    memset(&hv, 0, sizeof(hv));
     if (hv_font) {
         TTF_CloseFont(hv_font); hv_font = NULL; hv_font_pt = 0;
         destroy_glyph_cache();            // cached glyphs may be keyed on the closed handle
     }
+}
+
+// Back to the explorer, releasing the buffer and the font; unsaved changes are
+// lost, so the callers ask first
+static void hv_leave(AppContext *ctx) {
+    hexview_close(ctx);
+    ctx->explorer.current_mode = MODE_EXPLORER;
 }
 
 static bool hv_save(void) {
@@ -370,10 +380,10 @@ static bool hv_has_unsaved(void) {
 static void hv_answer_unsaved(AppContext *ctx, SDL_GameControllerButton btn) {
     switch (dialogs_unsaved_handle_button(ctx, btn)) {
     case DIALOGS_UNSAVED_SAVE:
-        if (hv_save_or_report(ctx)) ctx->explorer.current_mode = MODE_EXPLORER;
+        if (hv_save_or_report(ctx)) hv_leave(ctx);
         break;
     case DIALOGS_UNSAVED_DISCARD:
-        ctx->explorer.current_mode = MODE_EXPLORER;
+        hv_leave(ctx);
         break;
     case DIALOGS_UNSAVED_CANCEL:
     case DIALOGS_UNSAVED_WAIT:
@@ -395,7 +405,7 @@ void hexview_handle_button(AppContext *ctx, SDL_GameControllerButton btn, Uint32
     if (hv.mode == HVM_READ) {
         if (btn == ctx->config.cfg.k_back) {
             if (hv_has_unsaved()) dialogs_unsaved_open(ctx);
-            else                  ctx->explorer.current_mode = MODE_EXPLORER;
+            else                  hv_leave(ctx);
             return;
         }
         if (btn == SDL_CONTROLLER_BUTTON_START) {

@@ -41,9 +41,12 @@ FontSizeHeader=auto
 FontSizeFooter=auto
 FontSizeMenu=auto
 FontSizeHex=auto
-# Font filename (basename only, e.g. font.ttf) inside the fonts/ folder.
+# A font file name (e.g. font.ttf) inside the fonts/ folder, or
+# system/<path inside /opt/muos/share/font> for a system font.
 # Leave blank to use the first font found in fonts/.
 FontFile=
+# true = also offer the fonts in /opt/muos/share/font
+ShowSystemFonts=false
 
 [Paths]
 # Starting directory for the left pane

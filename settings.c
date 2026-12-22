@@ -54,8 +54,9 @@ struct SettingsState {
     SettingDef  general_defs[GENERAL_ROWS];
     SettingDef  display_defs[DISPLAY_ROWS];
     SettingDef  keys_defs[KEYS_ROWS];
+    int         nrows[SETTINGS_TAB_COUNT];          // rows in use (a hidden row is left out)
 
-    int         index;                              // selected row
+    int        index;                              // selected row
     int         tab;
     int         tab_indices[SETTINGS_TAB_COUNT];    // row remembered per tab
 
@@ -74,7 +75,7 @@ struct SettingsState {
 
     AppConfig   cfg_snapshot;           // cfg state at settings open (for discard)
     int         snapshot_theme_idx;     // current_named_theme at settings open
-    int         snapshot_font_idx;      // fonts_current_index() at settings open
+    char        snapshot_font[MAX_PATH];  // fonts_selected_path() at settings open
     int         snapshot_lang_idx;      // lang_current_index() at settings open
 
     // Derived render state (main thread only, rebuilt when its key differs).  The
@@ -138,6 +139,7 @@ bool settings_init(AppContext *ctx) {
         { "Settings_ThemePreset",  STYPE_PRESET, NULL,                  NULL, NULL, NULL, 0, 0,    0    },
         { "Settings_TintIcons",    STYPE_BOOL,   NULL, &cfg->tint_icons,  NULL, NULL, 0, 0,    0    },
         { "Settings_FontFile",     STYPE_FONT,   NULL,                  NULL, NULL, NULL, 0, 0,    0   },
+        { "Settings_ShowSystemFonts", STYPE_BOOL, NULL, &cfg->show_system_fonts, NULL, NULL, 0, 0, 0 },
         { "Settings_FontList",     STYPE_FONTSIZE, NULL, NULL, NULL, NULL, UI_FONT_LIST,   0, 0 },
         { "Settings_FontHeader",   STYPE_FONTSIZE, NULL, NULL, NULL, NULL, UI_FONT_HEADER, 0, 0 },
         { "Settings_FontFooter",   STYPE_FONTSIZE, NULL, NULL, NULL, NULL, UI_FONT_FOOTER, 0, 0 },
@@ -205,10 +207,22 @@ bool settings_init(AppContext *ctx) {
         (void)sizeof(general_fits_first);
         (void)sizeof(display_fits_first);
         (void)sizeof(keys_fits_first);
+        // Without a system font folder there is nothing to show: leave that row out
+        int hidden = -1;                        // row of the Display tab
+        if (!fonts_system_available()) {
+            for (int r = 0; r < DISPLAY_ROWS && hidden < 0; r++)
+                if (st->display_defs[r].bool_ptr == &cfg->show_system_fonts) hidden = r;
+            if (hidden >= 0)
+                memmove(&st->display_defs[hidden], &st->display_defs[hidden + 1],
+                        (size_t)(DISPLAY_ROWS - hidden - 1) * sizeof(st->display_defs[0]));
+        }
         for (int t = 0; t < SETTINGS_TAB_COUNT; t++) {
+            const int cut = t == 1 ? hidden : -1;
             int first[SET_MAX_ITEMS];
-            for (int g = 0; g < tabs[t].ngroups; g++) first[g] = tabs[t].g[g].first_row;
-            st->nitems[t] = settings_items_build(first, tabs[t].ngroups, tabs[t].nrows, st->items[t], SET_MAX_ITEMS);
+            for (int g = 0; g < tabs[t].ngroups; g++)
+                first[g] = tabs[t].g[g].first_row - (cut >= 0 && tabs[t].g[g].first_row > cut);
+            st->nrows[t] = tabs[t].nrows - (cut >= 0);
+            st->nitems[t] = settings_items_build(first, tabs[t].ngroups, st->nrows[t], st->items[t], SET_MAX_ITEMS);
             if (st->nitems[t] < 0) {            // cannot happen: the groups are checked at compile time
                 vtree_log("settings: invalid group table for tab %d\n", t);
                 free(st);
@@ -248,9 +262,9 @@ void settings_shutdown(AppContext *ctx) {
 // ---------------------------------------------------------------------------
 static SettingDef *tab_defs(SettingsState *st, int *count) {
     switch (st->tab) {
-        case 0: *count = GENERAL_ROWS; return st->general_defs;
-        case 1: *count = DISPLAY_ROWS; return st->display_defs;
-        case 2: *count = KEYS_ROWS;    return st->keys_defs;
+        case 0: *count = st->nrows[0]; return st->general_defs;
+        case 1: *count = st->nrows[1]; return st->display_defs;
+        case 2: *count = st->nrows[2]; return st->keys_defs;
         default: *count = 0; return NULL;
     }
 }
@@ -334,7 +348,7 @@ static void take_snapshot(AppContext *ctx) {
     SettingsState *st = ctx->settings;
     st->cfg_snapshot       = ctx->config.cfg;
     st->snapshot_theme_idx = ctx->config.current_named_theme;
-    st->snapshot_font_idx  = fonts_current_index();
+    copy_str(st->snapshot_font, fonts_selected_path(), sizeof(st->snapshot_font));
     st->snapshot_lang_idx  = lang_current_index();
 }
 
@@ -410,6 +424,8 @@ static void settings_adjust(AppContext *ctx, int dir) {
         if (d->bool_ptr == &cfg->show_hidden) {
             load_dir(ctx, 0, ctx->explorer.panes[0].current_path);
             load_dir(ctx, 1, ctx->explorer.panes[1].current_path);
+        } else if (d->bool_ptr == &cfg->show_system_fonts) {
+            fonts_set_system(ctx);
         } else if (d->bool_ptr == &cfg->exec_scripts && cfg->exec_scripts) {
             copy_str(st->toast_msg, tr("Settings_ExecWarning"), sizeof(st->toast_msg));
             st->save_toast = SDL_GetTicks() + 3500;
@@ -462,7 +478,7 @@ static void settings_do_close(AppContext *ctx) {
         // Discard path: restore cfg and UI state to what they were when settings opened
         ctx->config.cfg    = st->cfg_snapshot;
         ctx->config.current_named_theme = st->snapshot_theme_idx;
-        fonts_restore_index(ctx, st->snapshot_font_idx);
+        fonts_restore(ctx, st->snapshot_font);     // after cfg: the toggle decides the list
         lang_set_index(st->snapshot_lang_idx);
         lang_reload(ctx);
         destroy_glyph_cache();
@@ -867,8 +883,8 @@ static void draw_row(const DrawEnv *e, const SettingDef *d, int y, bool selected
         else
             snprintf(val, sizeof(val), "%s", tr("Settings_Custom"));
     } else if (d->type == STYPE_FONT) {
-        const char *bn = fonts_current_name();
-        snprintf(val, sizeof(val), "%s", bn ? bn : cfg->font_path);
+        const char *name = fonts_current_display_name();
+        snprintf(val, sizeof(val), "%s", name ? name : cfg->font_path);
     } else if (d->type == STYPE_CYCLE && d->int_ptr && d->opts) {
         int idx = *d->int_ptr;
         if (idx >= 0 && idx < d->hi) snprintf(val, sizeof(val), "%s", tr(d->opts[idx]));

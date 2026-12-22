@@ -5,7 +5,9 @@
 
 /* The UI sound effects.  The audio device is private to ui_audio.c. */
 
-void ui_audio_open(void);
+/* Open the device when UI sounds are on and close it when they are off.  Call at
+ * startup and once per frame, so that every way of changing the setting is seen. */
+void ui_audio_sync(const AppContext *ctx);
 void ui_audio_close(void);
 void ui_sound_navigate(AppContext *ctx);
 void ui_sound_confirm(AppContext *ctx);

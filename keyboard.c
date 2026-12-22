@@ -196,8 +196,7 @@ static void osk_press(AppContext *ctx) {
 // Leave the OSK for wherever its purpose came from.
 static void osk_cancel(AppContext *ctx) {
     if (ctx->input.osk_purpose == OSK_FOR_TEXT_EDIT) {
-        viewer_close(ctx);
-        ctx->explorer.current_mode = MODE_VIEW_TEXT;
+        viewer_osk_cancel(ctx);
     } else if (ctx->input.osk_purpose == OSK_FOR_TV_SEARCH) {
         ctx->explorer.current_mode = MODE_VIEW_TEXT;
     } else if (ctx->input.osk_purpose == OSK_FOR_SETTINGS_PATH) {
@@ -629,7 +628,8 @@ void draw_osk(AppContext *ctx) {
 
         // Caret: blinking bar (insert) or underline as wide as the character under
         // it (overwrite)
-        if ((render_frame_count() / 30) % 2 == 0) {
+        // (timed, not counted in frames: an idle screen draws few of them)
+        if ((SDL_GetTicks() / 500) % 2 == 0) {
             const int vpad = SDL_max(2, field->h / 8);
             const int caret_px = draw_x + caret_raw;
             SDL_SetRenderDrawColor(rend, P->field_text.r, P->field_text.g, P->field_text.b, 255);

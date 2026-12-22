@@ -328,6 +328,7 @@ void load_config(AppContext *ctx) {
     strcpy(ctx->config.cfg.start_right,      "/mnt/mmc");
     ctx->config.cfg.gamecontrollerdb[0] = '\0';  // empty = look for gamecontrollerdb.txt next to exe
     ctx->config.cfg.font_path[0] = '\0';  // blank → fonts_scan() picks first from ./fonts/
+    ctx->config.cfg.show_system_fonts = false;
     ctx->config.cfg.extra_image_ext_count = 0;
     ctx->config.cfg.extra_text_ext_count  = 0;
     ctx->config.cfg.show_hidden   = false;
@@ -468,6 +469,7 @@ void load_config(AppContext *ctx) {
         else if (strcmp(k, "FontSizeMenu")     == 0) parse_font_size(k, v, &ctx->config.cfg.font_override[UI_FONT_MENU]);
         else if (strcmp(k, "FontSizeHex")      == 0) parse_font_size(k, v, &ctx->config.cfg.font_override[UI_FONT_HEX]);
         else if (strcmp(k, "FontFile")         == 0) copy_str(ctx->config.cfg.font_path, v, sizeof(ctx->config.cfg.font_path));
+        else if (strcmp(k, "ShowSystemFonts") == 0) ctx->config.cfg.show_system_fonts = (strcmp(v,"true")==0 || strcmp(v,"1")==0);
         // [General]
         else if (strcmp(k, "ShowHidden")   == 0) ctx->config.cfg.show_hidden   = (strcmp(v,"true")==0 || strcmp(v,"1")==0);
         else if (strcmp(k, "RememberDirs") == 0) ctx->config.cfg.remember_dirs = (strcmp(v,"true")==0 || strcmp(v,"1")==0);
@@ -661,6 +663,7 @@ bool save_config(AppContext *ctx) {
         else        fprintf(f, "%s=auto\n", font_keys[r]);
     }
     put_value(f, "FontFile", ctx->config.cfg.font_path, "");
+    fprintf(f, "ShowSystemFonts=%s\n", ctx->config.cfg.show_system_fonts ? "true" : "false");
 
     fprintf(f, "\n[Paths]\n");
     put_value(f, "StartDirectoryLeft",  ctx->config.cfg.start_left,  "/");

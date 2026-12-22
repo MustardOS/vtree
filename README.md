@@ -22,7 +22,7 @@ Default buttons:
 | File list | D-pad Up/Down move, Left/Right change pane; L1/R1 page; **A** open; **B** clear marks, else go up; **Select** mark; **Y** menu |
 | Menus and dialogs | D-pad choose; **A** confirm; **B** or **Y** back |
 | Settings | L1/R1 change tab; D-pad Left/Right change value; **A** select; **B** close; **Y** clear a key binding (Keys tab) |
-| Text viewer | D-pad Up/Down move; Left/Right previous/next search match, or scroll sideways if there is no search and no unsaved change; L1/R1 page; **A** edit line; **Y** new, duplicate or delete line, and search; **X** match case; **Start** save; **B** close |
+| Text viewer | D-pad Up/Down move; Left/Right previous/next search match, or scroll sideways if there is no search; L1/R1 page; **A** edit line; **Y** new, duplicate or delete line, search, and format (JSON); **X** match case; **Start** save; **B** close |
 | Hex viewer | D-pad move; L1/R1 page; **A** edit byte; **Select** go to offset; **Start** save; **B** close. While editing or choosing an offset: Up/Down ±1, Left/Right −16/+16, **A** accept, **B** cancel |
 | Image viewer | D-pad pan; L1/R1 previous/next image; **Y**/**X** zoom in/out; **A** actual size/fit; **Select** fit; **B** close |
 | On-screen keyboard | D-pad move; **A** type; **X** backspace; **Y** ABC, abc, symbols; L1/R1 move caret; **Start** insert/overwrite; **Select** hide/show keys; **B** cancel |
@@ -49,7 +49,8 @@ With **Two Menu Mode** on, Y opens the file operations directly and Guide opens 
 ### Viewing and editing
 
 - Closing an editor with unsaved changes asks **Save**, **Discard** or **Cancel**.
-- The text viewer is view-only for files over 2 MB or 8192 lines, files with very long lines or binary content, and files without write permission. Lines of up to 255 bytes can be edited.
+- The text viewer is view-only for files over 2 MB, files with binary content, and files without write permission. Lines of up to 255 bytes can be edited.
+- **Format** in the text viewer's menu re-indents a `.json` file, keeping a tab or 2, 4 or 8 space indent and otherwise using 2 spaces. **Start** saves the result. For a file without write permission it formats the view only.
 - The hex viewer edits bytes in place without changing the file's length, and shows up to the first 16 MB of a file.
 
 ### Running scripts
@@ -76,7 +77,8 @@ Change settings in **Settings** and choose **Save Config**, or copy `config.ini.
 | `Rotation` | `0` | `0` none, `1` 90°, `2` 180°, `3` 270° clockwise |
 | `FontSizeList`, `FontSizeHeader`, `FontSizeFooter`, `FontSizeMenu` | `auto` | `auto` scales with the screen (18 px at 640x480); or a size in pixels, 8 to 128 |
 | `FontSizeHex` | `auto` | Fallback only; the hex viewer sizes text to the screen |
-| `FontFile` | blank | File name in `fonts/`; blank uses the first |
+| `FontFile` | blank | File name in `fonts/`, or `system/<path>` for a system font; blank uses the first |
+| `ShowSystemFonts` | `false` | Show system fonts: also offer the fonts in `/opt/muos/share/font` |
 | `StartDirectoryLeft` / `Right` | `/`, `/mnt/mmc` | Starting folders |
 | `GameControllerDB` | blank | Mapping file; blank tries `gamecontrollerdb.txt` beside the program, then `/usr/lib/` |
 | `ActiveTheme` | `Dark` | Theme name |
@@ -94,16 +96,16 @@ The D-pad and the viewer-specific buttons are fixed.
 ### Themes, fonts and languages
 
 - **Themes:** `.ini` files in `theme/`, each with a `[Theme.Name]` section. Colours are `#RRGGBB` or `#RRGGBBAA`: `Bg`, `AltBg`, `HeaderBg`, `Text`, `TextDisabled`, `LinkText`, `HighlightBg`, `HighlightText`, `MarkedText`, `MenuBg`, `MenuBorder`, an optional `Accent` (pane titles, selection bars, switches and box edges; `LinkText` is used if it is left out), and for the hex viewer `HexZero`, `HexCtrl`, `HexSpace`, `HexPunct`, `HexDigit`, `HexLetter`, `HexHigh`, `HexFull`.
-- **Fonts:** put `.ttf` or `.otf` files in `fonts/`, restart, and pick one under Settings → Display.
+- **Fonts:** put `.ttf` or `.otf` files in `fonts/`, restart, and pick one under Settings → Display. Where `/opt/muos/share/font` exists, **Show system fonts** adds the fonts in it and its subfolders to the choice. The hex viewer always uses the bundled JetBrains Mono.
 - **Languages:** copy `lang/English.ini` to `lang/Name.ini` and translate the values, keeping every key and the `%` placeholders.
 
 ## Command line
 
 ```
-vtree [--help] [--version] [--config FILE] [--rotate=0-3] [--debug] [--logfile FILE] [--keyb]
+vtree [--help] [--version] [--config FILE] [--rotate=0-3] [--debug] [--logfile FILE] [--perf] [--keyb]
 ```
 
-`--config` takes an existing file. `--keyb` uses a keyboard: arrows, Return (A), Escape (B), M (Y), Tab (Select), Page Up/Down, F1 (Guide), Backspace (X) and Insert (Start). These can be remapped with the `Kbd...` keys shown in `config.ini.example`.
+`--config` takes an existing file. `--perf` adds frame rate, draw time, CPU and memory figures to the debug log every 5 seconds. `--keyb` uses a keyboard: arrows, Return (A), Escape (B), M (Y), Tab (Select), Page Up/Down, F1 (Guide), Backspace (X) and Insert (Start). These can be remapped with the `Kbd...` keys shown in `config.ini.example`.
 
 The MustardOS launcher logs to `vtree.log` in the app folder.
 

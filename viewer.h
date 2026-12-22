@@ -4,11 +4,14 @@
 #include <SDL2/SDL.h>
 #include "appcontext.h"
 
-/* The text viewer / editor.  Its state is private to viewer.c. */
+/* The text viewer / editor.  Its state is private to viewer.c.  The text is
+ * held from viewer_open() until the viewer is left; viewer_close() frees it and
+ * may be called at any time. */
 
 void        viewer_open(AppContext *ctx, const char *path);
 void        viewer_close(AppContext *ctx);
 void        viewer_osk_commit(AppContext *ctx, const char *new_text);
+void        viewer_osk_cancel(AppContext *ctx);   /* back from the keyboard, text kept */
 bool        viewer_osk_is_pending(void);
 int         viewer_osk_line_index(void);
 const char *viewer_get_line(int idx);

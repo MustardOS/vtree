@@ -9,23 +9,45 @@
 //   D-pad          pan image (when zoomed beyond fit)
 //   L1 / R1        previous / next image in directory
 //   Y              zoom in  (+25% per press, max 800%)
-//   X              zoom out (−25% per press, min 25%)
+//   X              zoom out (−25% per press, down to 25% or, if smaller, fit)
+//                  (a zoom step that would pass the fit size stops at it)
 //   k_confirm      toggle 1:1 (actual pixels) vs fit-to-screen
 //   k_mark         reset to fit-to-screen
 //   k_back         close, return to explorer
+//
+// Large images: PNG, JPEG, BMP, GIF, TGA, PNM, QOI and WebP of more than
+// IMG_PROBE_MAX_PIXELS are refused from their header, and anything decoded that
+// is bigger than IV_KEEP_PIXELS or than the renderer's texture limit is kept
+// downscaled.  The header, zoom and pan always go by the original size.
+// SVG (told by content, as SDL_image tells it) is refused above IV_SVG_MAX_BYTES
+// and otherwise rasterised into an IV_SVG_BOX square, whose result then counts as
+// the original size.
 // -----------------------------------------------------------------------------
 #include "imgview.h"
+#include "dialogs.h"
 #include "fileop.h"
+#include "icons.h"
+#include "img_probe.h"
+#include "img_scale.h"
 #include "keyboard.h"
 #include "lang.h"
 #include "render.h"
 #include "ui_draw.h"
 #include <SDL2/SDL_image.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
 #include <dirent.h>
+#include <math.h>
+
+// Why an image was not decoded
+typedef enum {
+    IV_NOT_REFUSED,
+    IV_TOO_MANY_PIXELS,
+    IV_SVG_TOO_BIG          // the file, in bytes
+} IvRefusal;
 
 // ---------------------------------------------------------------------------
 // State
@@ -34,8 +56,9 @@ typedef struct {
     char        path[MAX_PATH];
     char        dir[MAX_PATH];      // directory containing the file
     SDL_Texture *tex;
-    int         img_w, img_h;       // original image dimensions in pixels
+    int         img_w, img_h;       // original image dimensions in pixels (the texture may be smaller)
     bool        load_failed;
+    IvRefusal   refused;            // refused as too large (load_failed is set too)
 
     // Zoom — stored as a rational: zoom_num/zoom_den.
     // At fit-to-screen both values are set to match the fit factor.
@@ -49,30 +72,13 @@ typedef struct {
     bool        at_fit;             // true when zoom == fit_zoom (reset state)
 
     // Sibling image navigation
-    char        siblings[MAX_FILES][256];  // basenames of image files in dir
+    char      **siblings;           // basenames of image files in dir; array and names owned
     int         sibling_count;
+    int         sibling_cap;
     int         sibling_idx;        // index of current file in siblings[]
 } ImgViewState;
 
 static ImgViewState iv;
-
-// ---------------------------------------------------------------------------
-// Known image extensions — must match is_image_file() in icons.c
-// ---------------------------------------------------------------------------
-static bool iv_is_image(const char *name) {
-    static const char *exts[] = {
-        ".png",".jpg",".jpeg",".bmp",".gif",".tga",
-        ".tiff",".tif",".webp",".lbm",".pnm",".pbm",".pgm",".ppm",".xcf",".xpm",
-        NULL
-    };
-    const char *dot = strrchr(name, '.');
-    if (!dot) return false;
-    char lo[16]; int i = 0;
-    while (dot[i] && i < 15) { lo[i] = (char)tolower((unsigned char)dot[i]); i++; }
-    lo[i] = '\0';
-    for (int j = 0; exts[j]; j++) if (strcmp(lo, exts[j]) == 0) return true;
-    return false;
-}
 
 // ---------------------------------------------------------------------------
 // Geometry helpers
@@ -120,27 +126,53 @@ static void iv_clamp_pan(AppContext *ctx) {
 // Sibling scan — collect image files in the same directory, sorted
 // ---------------------------------------------------------------------------
 static int iv_name_cmp(const void *a, const void *b) {
-    return strcasecmp((const char *)a, (const char *)b);
+    return strcasecmp(*(char *const *)a, *(char *const *)b);
 }
 
-static void iv_scan_siblings(const char *dir, const char *current_name) {
-    iv.sibling_count = 0;
-    iv.sibling_idx   = 0;
+static void iv_free_siblings(void) {
+    for (int i = 0; i < iv.sibling_count; i++) free(iv.siblings[i]);
+    free(iv.siblings);
+    iv.siblings      = NULL;
+    iv.sibling_count = iv.sibling_cap = iv.sibling_idx = 0;
+}
+
+// Append a copy of name; false if it cannot be stored, leaving the list as it was
+static bool iv_add_sibling(const char *name) {
+    if (iv.sibling_count == iv.sibling_cap) {
+        if (iv.sibling_cap > INT_MAX / 2) return false;
+        const int cap = iv.sibling_cap ? iv.sibling_cap * 2 : 32;
+        if ((size_t)cap > SIZE_MAX / sizeof(*iv.siblings)) return false;
+        char **grown = realloc(iv.siblings, (size_t)cap * sizeof(*iv.siblings));
+        if (!grown) return false;
+        iv.siblings    = grown;
+        iv.sibling_cap = cap;
+    }
+    char *copy = strdup(name);
+    if (!copy) return false;
+    iv.siblings[iv.sibling_count++] = copy;
+    return true;
+}
+
+static void iv_scan_siblings(AppContext *ctx, const char *dir, const char *current_name) {
+    iv_free_siblings();
 
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *e;
-    while ((e = readdir(d)) && iv.sibling_count < MAX_FILES) {
-        if (e->d_name[0] == '.') continue;
-        if (iv_is_image(e->d_name)) {
-            copy_str(iv.siblings[iv.sibling_count], e->d_name, sizeof(iv.siblings[iv.sibling_count]));
-            iv.sibling_count++;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' || !is_image_file(ctx, e->d_name)) continue;
+        if (!iv_add_sibling(e->d_name)) {
+            // A partial list could leave out the current image, so keep none
+            vtree_log("[imgview] out of memory listing %s; previous/next disabled\n", dir);
+            iv_free_siblings();
+            break;
         }
     }
     closedir(d);
+    if (iv.sibling_count == 0) return;
 
     // Sort alphabetically
-    qsort(iv.siblings, iv.sibling_count, 256, iv_name_cmp);
+    qsort(iv.siblings, (size_t)iv.sibling_count, sizeof(*iv.siblings), iv_name_cmp);
 
     // Find current file
     for (int i = 0; i < iv.sibling_count; i++) {
@@ -152,6 +184,150 @@ static void iv_scan_siblings(const char *dir, const char *current_name) {
 }
 
 // ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+#define IV_KEEP_PIXELS (4u * 1024u * 1024u)     // larger images are kept downscaled to this
+
+static size_t iv_read_at(void *user, uint64_t offset, void *buf, size_t n) {
+    SDL_RWops *rw = user;
+    if (offset > INT64_MAX || SDL_RWseek(rw, (Sint64)offset, RW_SEEK_SET) < 0) return 0;
+    return SDL_RWread(rw, buf, 1, n);
+}
+
+#define IV_SVG_MAX_BYTES (4u * 1024u * 1024u)
+#define IV_SVG_BOX       2048
+
+// Rasterise the SVG at the start of rw.  It is read into a bounded buffer and
+// parsed from there, so that the bytes counted are the bytes parsed.
+static SDL_Surface *iv_decode_svg(SDL_RWops *rw, const char *path, IvRefusal *refused) {
+    Uint8 *data = malloc(IV_SVG_MAX_BYTES + 1);     // one more, to see that there is more
+    if (!data) {
+        vtree_log("[imgview] out of memory reading %s\n", path);
+        return NULL;
+    }
+    size_t len = 0, got;
+    while (len <= IV_SVG_MAX_BYTES && (got = SDL_RWread(rw, data + len, 1, IV_SVG_MAX_BYTES + 1 - len)) > 0)
+        len += got;
+
+    SDL_Surface *surf = NULL;
+    if (len > IV_SVG_MAX_BYTES) {
+        vtree_log("[imgview] refused, SVG file too large: %s\n", path);
+        *refused = IV_SVG_TOO_BIG;
+    } else {
+        // Both dimensions are given, so that the result is bounded by the box
+        // whatever the shape of the drawing
+        SDL_RWops *mem = SDL_RWFromConstMem(data, (int)len);
+        if (mem) {
+            surf = IMG_LoadSizedSVG_RW(mem, IV_SVG_BOX, IV_SVG_BOX);
+            SDL_RWclose(mem);
+        }
+        if (!surf) {
+            vtree_log("[imgview] decode FAILED: %s (%s)\n", path, IMG_GetError());
+        } else if (surf->w <= 0 || surf->h <= 0) {
+            vtree_log("[imgview] empty image: %s\n", path);
+            SDL_FreeSurface(surf);
+            surf = NULL;
+        }
+    }
+    free(data);
+    return surf;
+}
+
+// Decode path, unless it is too large (*refused) or its header cannot be read.
+// The header is probed and the image decoded through the same open file, by the
+// loader for the probed format, so that the size checked is the size used.
+static SDL_Surface *iv_decode(const char *path, IvRefusal *refused) {
+    *refused = IV_NOT_REFUSED;
+    SDL_RWops *rw = SDL_RWFromFile(path, "rb");
+    if (!rw) {
+        vtree_log("[imgview] cannot open %s (%s)\n", path, SDL_GetError());
+        return NULL;
+    }
+
+    // As IMG_Load does it: the extension is the type, and alone selects TGA
+    const char *dot = strrchr(path, '.');
+    const char *ext = dot ? dot + 1 : NULL;
+    ImgInfo info;
+    const ImgProbeResult probed = img_probe(iv_read_at, rw, ext && strcasecmp(ext, "tga") == 0, &info);
+
+    // SDL_image tries SVG before WebP, QOI and the formats not probed here, so a
+    // file of those that it would take for SVG must go the SVG way
+    const bool may_be_svg = info.format == IMG_FMT_UNKNOWN || info.format == IMG_FMT_WEBP
+                         || info.format == IMG_FMT_QOI;
+
+    SDL_Surface *surf = NULL;
+    if (SDL_RWseek(rw, 0, RW_SEEK_SET) != 0) {
+        vtree_log("[imgview] cannot rewind %s\n", path);
+    } else if (may_be_svg && IMG_isSVG(rw)) {       // (leaves the position where it was)
+        surf = iv_decode_svg(rw, path, refused);
+    } else if (probed == IMG_PROBE_BAD) {
+        vtree_log("[imgview] unreadable image header: %s\n", path);
+    } else if (probed == IMG_PROBE_OK && img_probe_too_large(info.width, info.height)) {
+        vtree_log("[imgview] refused, too large: %s (%ux%u)\n", path, (unsigned)info.width, (unsigned)info.height);
+        *refused = IV_TOO_MANY_PIXELS;
+    } else {
+        switch (info.format) {
+        case IMG_FMT_PNG:     surf = IMG_LoadPNG_RW(rw); break;
+        case IMG_FMT_JPEG:    surf = IMG_LoadJPG_RW(rw); break;
+        case IMG_FMT_BMP:     surf = IMG_LoadBMP_RW(rw); break;
+        case IMG_FMT_GIF:     surf = IMG_LoadGIF_RW(rw); break;
+        case IMG_FMT_TGA:     surf = IMG_LoadTGA_RW(rw); break;
+        case IMG_FMT_PNM:     surf = IMG_LoadPNM_RW(rw); break;
+        case IMG_FMT_QOI:     surf = IMG_LoadQOI_RW(rw); break;
+        case IMG_FMT_WEBP:    surf = IMG_LoadWEBP_RW(rw); break;
+        case IMG_FMT_UNKNOWN: surf = IMG_LoadTyped_RW(rw, 0, ext); break;    // not bounded before decoding
+        }
+        if (!surf) vtree_log("[imgview] decode FAILED: %s (%s)\n", path, IMG_GetError());
+    }
+    SDL_RWclose(rw);
+    return surf;
+}
+
+// One row of any surface as RGBA bytes.  A blit, not SDL_ConvertPixels, because it
+// honours palettes and colour keys; so no second full-size copy is made.
+typedef struct {
+    SDL_Surface *src;
+    SDL_Surface *line;      // src->w x 1, RGBA32
+} IvRows;
+
+static int iv_row(void *user, int y, uint8_t *row) {
+    const IvRows *r = user;
+    SDL_Rect from = { 0, y, r->src->w, 1 };
+    // (cleared first: pixels matching the colour key are skipped, and so stay transparent)
+    if (SDL_FillRect(r->line, NULL, 0) != 0 || SDL_BlitSurface(r->src, &from, r->line, NULL) != 0) return 0;
+    memcpy(row, r->line->pixels, (size_t)r->src->w * 4);
+    return 1;
+}
+
+// The surface to make the texture from: surf itself if small enough, else a
+// downscaled copy.  Takes ownership of surf; NULL if the copy cannot be made.
+static SDL_Surface *iv_shrink(AppContext *ctx, SDL_Surface *surf) {
+    SDL_RendererInfo ri;
+    int max_w = 0, max_h = 0;       // 0: no limit reported
+    if (SDL_GetRendererInfo(ctx->render.renderer, &ri) == 0) {
+        max_w = ri.max_texture_width;
+        max_h = ri.max_texture_height;
+    }
+    int w, h;
+    img_scale_target(surf->w, surf->h, IV_KEEP_PIXELS, max_w, max_h, &w, &h);
+    if (w == surf->w && h == surf->h) return surf;
+
+    SDL_Surface *out = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_RGBA32);
+    IvRows rows = { surf, SDL_CreateRGBSurfaceWithFormat(0, surf->w, 1, 32, SDL_PIXELFORMAT_RGBA32) };
+    const bool ok = out && rows.line
+        && SDL_SetSurfaceBlendMode(surf, SDL_BLENDMODE_NONE) == 0      // copy alpha, do not blend
+        && img_scale_area(surf->w, surf->h, iv_row, &rows, out->pixels, w, h, (size_t)out->pitch);
+    if (!ok) {
+        vtree_log("[imgview] cannot downscale %dx%d to %dx%d (%s)\n", surf->w, surf->h, w, h, SDL_GetError());
+        SDL_FreeSurface(out);
+        out = NULL;
+    }
+    SDL_FreeSurface(rows.line);
+    SDL_FreeSurface(surf);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // Load texture from path, update state
 // ---------------------------------------------------------------------------
 static void iv_load(AppContext *ctx, const char *path) {
@@ -159,18 +335,29 @@ static void iv_load(AppContext *ctx, const char *path) {
     iv.img_w = iv.img_h = 0;
     iv.load_failed = false;
 
-    SDL_Surface *surf = IMG_Load(path);
-    if (!surf) {
-        vtree_log("[imgview] IMG_Load FAILED: %s (%s)\n", path, IMG_GetError());
+    SDL_Surface *surf = iv_decode(path, &iv.refused);
+    if (iv.refused != IV_NOT_REFUSED) {
+        char text[DIALOGS_MESSAGE_MAX];
+        if (iv.refused == IV_SVG_TOO_BIG)
+            snprintf(text, sizeof(text), tr("ImgView_SvgTooLargeText"), (int)(IV_SVG_MAX_BYTES / (1024u * 1024u)));
+        else
+            snprintf(text, sizeof(text), tr("ImgView_TooLargeText"), (int)(IMG_PROBE_MAX_PIXELS / 1000000u));
+        dialogs_message_open(ctx, tr("ImgView_TooLarge"), text);
+    }
+    if (!surf) { iv.load_failed = true; return; }
+
+    const int w = surf->w, h = surf->h;
+    surf = iv_shrink(ctx, surf);
+    if (!surf) { iv.load_failed = true; return; }
+
+    iv.tex = SDL_CreateTextureFromSurface(ctx->render.renderer, surf);
+    SDL_FreeSurface(surf);
+    if (!iv.tex) {
+        vtree_log("[imgview] no texture for %s (%s)\n", path, SDL_GetError());
         iv.load_failed = true; return;
     }
-
-    iv.img_w = surf->w;
-    iv.img_h = surf->h;
-    iv.tex   = SDL_CreateTextureFromSurface(ctx->render.renderer, surf);
-    SDL_FreeSurface(surf);
-
-    if (!iv.tex) { iv.load_failed = true; return; }
+    iv.img_w = w;
+    iv.img_h = h;
     iv_reset_fit(ctx);
 }
 
@@ -178,6 +365,7 @@ static void iv_load(AppContext *ctx, const char *path) {
 // Public API
 // ---------------------------------------------------------------------------
 void imgview_open(AppContext *ctx, const char *path) {
+    imgview_close(ctx);
     memset(&iv, 0, sizeof(iv));
     copy_str(iv.path, path, sizeof(iv.path));
 
@@ -187,10 +375,10 @@ void imgview_open(AppContext *ctx, const char *path) {
         int dlen = (int)(slash - path);
         if (dlen == 0) { iv.dir[0] = '/'; iv.dir[1] = '\0'; }
         else { strncpy(iv.dir, path, dlen); iv.dir[dlen] = '\0'; }
-        iv_scan_siblings(iv.dir, slash + 1);
+        iv_scan_siblings(ctx, iv.dir, slash + 1);
     } else {
         strcpy(iv.dir, ".");
-        iv_scan_siblings(".", path);
+        iv_scan_siblings(ctx, ".", path);
     }
 
     iv_load(ctx, path);
@@ -203,6 +391,13 @@ void imgview_open(AppContext *ctx, const char *path) {
 void imgview_close(AppContext *ctx) {
     (void)ctx;
     if (iv.tex) { SDL_DestroyTexture(iv.tex); iv.tex = NULL; }
+    iv_free_siblings();
+}
+
+// Back to the explorer, releasing the image and the list
+static void iv_leave(AppContext *ctx) {
+    imgview_close(ctx);
+    ctx->explorer.current_mode = MODE_EXPLORER;
 }
 
 // Navigate to sibling by delta (-1 = prev, +1 = next)
@@ -219,15 +414,36 @@ static void iv_nav_sibling(AppContext *ctx, int delta) {
 // Input
 // ---------------------------------------------------------------------------
 #define IV_PAN_STEP   24    // pixels per d-pad repeat at 1× zoom, at 640x480 (scaled with ui_len)
-#define IV_ZOOM_STEP  0.25f // zoom increment per L1/R1 press
+#define IV_ZOOM_STEP  0.25f // zoom increment per Y/X press
 #define IV_ZOOM_MIN   0.25f
 #define IV_ZOOM_MAX   8.0f
+#define IV_ZOOM_SNAP  0.001f // closer to the fit zoom than this is the fit zoom
+
+// One zoom step up or down.  A step that reaches or would pass the fit zoom stops
+// there, so that stepping one way and back returns exactly to fit.
+static void iv_zoom_step(AppContext *ctx, float step) {
+    float nz = iv.zoom + step;
+    // (a large image fits below the minimum: zooming out must not then zoom in)
+    const float zmin = iv.fit_zoom < IV_ZOOM_MIN ? iv.fit_zoom : IV_ZOOM_MIN;
+    if (nz > IV_ZOOM_MAX) nz = IV_ZOOM_MAX;
+    if (nz < zmin)        nz = zmin;
+
+    if (fabsf(nz - iv.fit_zoom) < IV_ZOOM_SNAP || (iv.zoom - iv.fit_zoom) * (nz - iv.fit_zoom) < 0.0f) {
+        iv_reset_fit(ctx);
+        return;
+    }
+    iv.zoom   = nz;
+    iv.at_fit = false;
+    iv_clamp_pan(ctx);
+}
 
 void imgview_handle_button(AppContext *ctx, SDL_GameControllerButton btn, Uint32 now) {
     (void)now;
 
+    if (dialogs_dismiss(ctx)) return;       // the "too large" box takes the press
+
     if (btn == ctx->config.cfg.k_back) {
-        ctx->explorer.current_mode = MODE_EXPLORER;
+        iv_leave(ctx);
         return;
     }
 
@@ -252,21 +468,13 @@ void imgview_handle_button(AppContext *ctx, SDL_GameControllerButton btn, Uint32
 
     // Y — zoom in
     if (btn == SDL_CONTROLLER_BUTTON_Y) {
-        float nz = iv.zoom + IV_ZOOM_STEP;
-        if (nz > IV_ZOOM_MAX) nz = IV_ZOOM_MAX;
-        iv.zoom   = nz;
-        iv.at_fit = false;
-        iv_clamp_pan(ctx);
+        iv_zoom_step(ctx, IV_ZOOM_STEP);
         return;
     }
 
     // X — zoom out
     if (btn == SDL_CONTROLLER_BUTTON_X) {
-        float nz = iv.zoom - IV_ZOOM_STEP;
-        if (nz < IV_ZOOM_MIN) nz = IV_ZOOM_MIN;
-        iv.zoom   = nz;
-        iv.at_fit = (iv.zoom == iv.fit_zoom);
-        iv_clamp_pan(ctx);
+        iv_zoom_step(ctx, -IV_ZOOM_STEP);
         return;
     }
 
@@ -297,6 +505,11 @@ void imgview_handle_button(AppContext *ctx, SDL_GameControllerButton btn, Uint32
     if (iv.pan_x != old_x || iv.pan_y != old_y) iv.at_fit = false;
 }
 
+void imgview_handle_repeat(AppContext *ctx, SDL_GameControllerButton btn, Uint32 now) {
+    // Only a fresh press may dismiss a message box, not a button still held
+    if (!dialogs_message_is_active(ctx)) imgview_handle_button(ctx, btn, now);
+}
+
 // ---------------------------------------------------------------------------
 // Render
 // ---------------------------------------------------------------------------
@@ -325,7 +538,8 @@ void imgview_draw(AppContext *ctx) {
 
     // ── Image area ────────────────────────────────────────────────────────────
     if (iv.load_failed || !iv.tex) {
-        const char *msg = iv.load_failed ? tr("ImgView_LoadFailed") : tr("ImgView_NoImage");
+        const char *msg = iv.refused != IV_NOT_REFUSED ? tr("ImgView_TooLarge")
+                        : iv.load_failed ? tr("ImgView_LoadFailed") : tr("ImgView_NoImage");
         int mw = 0;
         if (ctx->render.font_list) TTF_SizeText(ctx->render.font_list, msg, &mw, NULL);
         draw_txt(ctx->render.font_list, msg,
@@ -373,4 +587,6 @@ void imgview_draw(AppContext *ctx) {
                                      : (multi ? "Hint_Img_ZoomedMulti" : "Hint_Img_Zoomed");
     const HintSpec hs = { hint_key ? tr(hint_key) : "", NULL, { have_image ? HINT_PROT_IMG : HINT_PROT_IMG_BROWSE, false, false }, false };
     ui_draw_footer_hints(ctx, &hs, ui_len(ctx, 8), ctx->render.view_w, ctx->render.view_h, 0);
+
+    dialogs_editor_draw(ctx);       // the message box, if shown
 }

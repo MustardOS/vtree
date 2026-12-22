@@ -6,7 +6,7 @@
 #include "ui_scale.h"
 
 #define MAX_PATH           1024
-#define MAX_FILES          1000   // imgview sibling cap — do not remove
+#define MAX_FILES          1000   // no longer used (was the imgview sibling cap)
 #define FILES_INIT_CAP     512
 
 typedef enum {
@@ -108,7 +108,8 @@ typedef struct {
     // Extra file-type extensions (appended to built-in lists at runtime)
 #define MAX_EXTRA_EXTS 64
 #define MAX_EXT_LEN    16
-    char font_path[MAX_PATH];              // basename of active font file (e.g. "font.ttf")
+    char font_path[MAX_PATH];              // FontFile=: a file in fonts/ ("font.ttf") or "system/<path>"
+    bool show_system_fonts;                // also list the fonts under the system font folder
     char extra_image_exts[MAX_EXTRA_EXTS][MAX_EXT_LEN];
     int  extra_image_ext_count;
     char extra_text_exts[MAX_EXTRA_EXTS][MAX_EXT_LEN];

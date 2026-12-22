@@ -10,8 +10,9 @@
 #define UI_AUDIO_SR 22050
 
 static SDL_AudioDeviceID ui_audio_dev = 0;
+static bool              ui_audio_wanted;   /* the setting last seen by ui_audio_sync() */
 
-void ui_audio_open(void) {
+static void ui_audio_open(void) {
     if (ui_audio_dev) return;
     SDL_AudioSpec want = {0};
     want.freq     = UI_AUDIO_SR;
@@ -24,6 +25,18 @@ void ui_audio_open(void) {
 
 void ui_audio_close(void) {
     if (ui_audio_dev) { SDL_CloseAudioDevice(ui_audio_dev); ui_audio_dev = 0; }
+    ui_audio_wanted = false;
+}
+
+// Acts only on a change, so a device that fails to open is not retried each frame
+void ui_audio_sync(const AppContext *ctx) {
+    if (ctx->config.cfg.ui_sounds == ui_audio_wanted) return;
+    if (ctx->config.cfg.ui_sounds) {
+        ui_audio_open();
+        ui_audio_wanted = true;
+    } else {
+        ui_audio_close();
+    }
 }
 
 // Square wave — retro/crunchy, used for navigate/mark/tab ticks

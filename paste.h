@@ -59,7 +59,8 @@ void paste_abort_request(AppContext *ctx);
  * empty the clipboard, reload both panes and return to the explorer (if the
  * thread refused the paste, having created nothing, because a source holds the
  * destination, a source would be written into, a folder could not be examined,
- * or for lack of memory: keep the clipboard and show why). */
-void paste_poll(AppContext *ctx);
+ * or for lack of memory: keep the clipboard and show why).  Returns true if it
+ * collected the thread, which changes what is on screen. */
+bool paste_poll(AppContext *ctx);
 
 #endif /* PASTE_H */

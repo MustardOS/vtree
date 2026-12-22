@@ -91,6 +91,9 @@ void dialogs_about_handle_release(AppContext *ctx, SDL_GameControllerButton btn)
  * the frame. */
 void dialogs_about_draw(AppContext *ctx);
 
+/* True while the message box is shown or waiting to be drawn. */
+bool dialogs_message_is_active(AppContext *ctx);
+
 /* Dismiss the message box or, failing that, the file info box.  Returns false
  * if neither was shown, so the button press is still unused.  A message box
  * that has not been drawn yet stays, but the press counts as used. */

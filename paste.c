@@ -794,20 +794,21 @@ void paste_abort_request(AppContext *ctx) {
     ctx->paste->progress.abort_requested = true;
 }
 
-void paste_poll(AppContext *ctx) {
+bool paste_poll(AppContext *ctx) {
     PasteState *st = ctx->paste;
-    if (!(st->running && st->done)) return;
+    if (!(st->running && st->done)) return false;
     pthread_join(st->tid, NULL);
     st->running = false;
     if (st->refusal != REFUSE_NONE) {
         refuse_paste(ctx, st->refusal);
-        return;
+        return true;
     }
     fileactions_clipboard_clear(ctx);
     load_dir(ctx, 0, ctx->explorer.panes[0].current_path);
     load_dir(ctx, 1, ctx->explorer.panes[1].current_path);
     ctx->explorer.current_mode = MODE_EXPLORER;
     if (st->failed > 0) dialogs_failures_open(ctx, st->failed, st->prog_total);
+    return true;
 }
 
 // ---------------------------------------------------------------------------

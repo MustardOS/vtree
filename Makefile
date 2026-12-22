@@ -12,7 +12,7 @@
 CC      ?= gcc
 TARGET  := vtree
 
-SRCS    := main.c config.c fileop.c viewer.c hexview.c imgview.c keyboard.c snake.c lang.c ui_audio.c render.c fonts.c icons.c settings.c diskinfo.c paste.c explorer.c dialogs.c menu.c fileactions.c ui_draw.c ui_shapes.c ui_colour.c osk_layout.c osk_field.c settings_layout.c text_fit.c ui_scale.c flat_palette.c explorer_layout.c flat_layout.c hint_markup.c hint_line.c hint_keys.c kbd_labels.c
+SRCS    := main.c config.c fileop.c viewer.c hexview.c imgview.c keyboard.c snake.c lang.c ui_audio.c render.c fonts.c icons.c settings.c diskinfo.c paste.c explorer.c dialogs.c menu.c fileactions.c ui_draw.c ui_shapes.c ui_colour.c osk_layout.c osk_field.c settings_layout.c text_fit.c ui_scale.c flat_palette.c explorer_layout.c flat_layout.c hint_markup.c hint_line.c hint_keys.c kbd_labels.c json_format.c text_lines.c perf.c redraw.c text_cache.c img_probe.c img_scale.c font_name.c font_list.c
 OBJS    := $(SRCS:.c=.o)
 
 SDL2_CFLAGS :=
@@ -67,7 +67,14 @@ TESTDIR    := build-test
 TEST_FLAGS := -Wall -Wextra -std=c99 -g -O0 -DSDL_MAIN_HANDLED -D_POSIX_C_SOURCE=200809L \
               -fsanitize=address,undefined -fno-sanitize-recover=undefined
 
-test: $(TESTDIR)/ui_shapes_test $(TESTDIR)/osk_layout_test $(TESTDIR)/osk_field_test $(TESTDIR)/settings_layout_test $(TESTDIR)/lang_test $(TESTDIR)/text_fit_test $(TESTDIR)/settings_tabs_test $(TESTDIR)/ui_scale_test $(TESTDIR)/config_test $(TESTDIR)/flat_palette_test $(TESTDIR)/explorer_layout_test $(TESTDIR)/flat_layout_test $(TESTDIR)/hint_markup_test $(TESTDIR)/hint_line_test $(TESTDIR)/kbd_labels_test $(TESTDIR)/hint_keys_test
+test: $(TESTDIR)/ui_shapes_test $(TESTDIR)/osk_layout_test $(TESTDIR)/osk_field_test $(TESTDIR)/settings_layout_test $(TESTDIR)/lang_test $(TESTDIR)/text_fit_test $(TESTDIR)/settings_tabs_test $(TESTDIR)/ui_scale_test $(TESTDIR)/config_test $(TESTDIR)/flat_palette_test $(TESTDIR)/explorer_layout_test $(TESTDIR)/flat_layout_test $(TESTDIR)/hint_markup_test $(TESTDIR)/hint_line_test $(TESTDIR)/kbd_labels_test $(TESTDIR)/hint_keys_test $(TESTDIR)/json_format_test $(TESTDIR)/text_lines_test $(TESTDIR)/perf_test $(TESTDIR)/redraw_test $(TESTDIR)/text_cache_test $(TESTDIR)/img_probe_test $(TESTDIR)/img_scale_test $(TESTDIR)/font_name_test $(TESTDIR)/font_list_test
+	$(TESTDIR)/font_name_test
+	$(TESTDIR)/font_list_test
+	$(TESTDIR)/img_probe_test
+	$(TESTDIR)/img_scale_test
+	$(TESTDIR)/text_cache_test
+	$(TESTDIR)/redraw_test
+	$(TESTDIR)/perf_test
 	$(TESTDIR)/ui_scale_test
 	$(TESTDIR)/config_test
 	$(TESTDIR)/lang_test lang
@@ -86,6 +93,34 @@ test: $(TESTDIR)/ui_shapes_test $(TESTDIR)/osk_layout_test $(TESTDIR)/osk_field_
 	$(TESTDIR)/hint_line_test
 	$(TESTDIR)/kbd_labels_test
 	$(TESTDIR)/hint_keys_test
+	$(TESTDIR)/json_format_test
+	$(TESTDIR)/text_lines_test
+
+$(TESTDIR)/font_name_test: tests/font_name_test.c font_name.c font_name.h text_fit.c text_fit.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) -o $@ tests/font_name_test.c font_name.c text_fit.c
+
+# font_list_test builds its font folders, links included, in a temporary directory
+$(TESTDIR)/font_list_test: tests/font_list_test.c font_list.c font_list.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) -o $@ tests/font_list_test.c font_list.c
+
+$(TESTDIR)/img_probe_test: tests/img_probe_test.c img_probe.c img_probe.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) -o $@ tests/img_probe_test.c img_probe.c
+
+$(TESTDIR)/img_scale_test: tests/img_scale_test.c img_scale.c img_scale.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) -o $@ tests/img_scale_test.c img_scale.c -lm
+
+$(TESTDIR)/redraw_test: tests/redraw_test.c redraw.c redraw.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) $(SDL2_CFLAGS) -o $@ tests/redraw_test.c redraw.c
+
+# perf_test stubs vtree_log and render_cache_stats
+$(TESTDIR)/perf_test: tests/perf_test.c perf.c perf.h render.h appcontext.h vtree_types.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) $(SDL2_CFLAGS) -o $@ tests/perf_test.c perf.c
 
 $(TESTDIR)/flat_layout_test: tests/flat_layout_test.c flat_layout.c flat_layout.h ui_scale.c ui_scale.h
 	@mkdir -p $(TESTDIR)
@@ -150,9 +185,21 @@ $(TESTDIR)/lang_test: tests/lang_test.c lang.c lang.h fileop.h appcontext.h hint
 	$(HOSTCC) $(TEST_FLAGS) $(SDL2_CFLAGS) -o $@ tests/lang_test.c lang.c hint_markup.c
 
 # osk_field.c takes utf8_next() from render.c, which links the SDL libraries.
-$(TESTDIR)/osk_field_test: tests/osk_field_test.c osk_field.c osk_field.h render.c render.h
+$(TESTDIR)/osk_field_test: tests/osk_field_test.c osk_field.c osk_field.h render.c render.h text_cache.c text_cache.h
 	@mkdir -p $(TESTDIR)
-	$(HOSTCC) $(TEST_FLAGS) $(SDL2_CFLAGS) -o $@ tests/osk_field_test.c osk_field.c render.c -lSDL2_ttf -lSDL2
+	$(HOSTCC) $(TEST_FLAGS) $(SDL2_CFLAGS) -o $@ tests/osk_field_test.c osk_field.c render.c text_cache.c -lSDL2_ttf -lSDL2
+
+$(TESTDIR)/text_cache_test: tests/text_cache_test.c text_cache.c text_cache.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) -DTEXT_CACHE_TEST_ALLOC -o $@ tests/text_cache_test.c text_cache.c
+
+$(TESTDIR)/json_format_test: tests/json_format_test.c json_format.c json_format.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) -o $@ tests/json_format_test.c json_format.c
+
+$(TESTDIR)/text_lines_test: tests/text_lines_test.c text_lines.c text_lines.h
+	@mkdir -p $(TESTDIR)
+	$(HOSTCC) $(TEST_FLAGS) -DTEXT_LINES_TEST_ALLOC -o $@ tests/text_lines_test.c text_lines.c
 
 # After the rules above, so that "all" stays the default goal.
 -include $(OBJS:.o=.d)

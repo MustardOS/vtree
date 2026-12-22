@@ -13,6 +13,8 @@
 #include "lang.h"
 #include "menu.h"
 #include "paste.h"
+#include "perf.h"
+#include "redraw.h"
 #include "render.h"
 #include "settings.h"
 #include "ui_draw.h"
@@ -86,6 +88,7 @@ static void derive_view(AppContext *ctx) {
     ctx->config.cfg.screen_rotation = ctx->config.cfg.rotation;
     ctx->render.view_w = ctx->config.cfg.screen_w;
     ctx->render.view_h = ctx->config.cfg.screen_h;
+    render_set_view_size(ctx->render.view_w, ctx->render.view_h);
 }
 
 void app_apply_rotation(AppContext *ctx) {
@@ -230,8 +233,10 @@ static void vtree_exec_script(const char *path) {
 // When render_target is NULL (no rotation) this is a plain SDL_RenderPresent.
 // ---------------------------------------------------------------------------
 static void present_frame(void) {
+    perf_draw_end();
     if (!render_target) {
         SDL_RenderPresent(g_app.render.renderer);
+        perf_present_end();
         return;
     }
     SDL_SetRenderTarget(g_app.render.renderer, NULL);
@@ -250,6 +255,7 @@ static void present_frame(void) {
         SDL_RenderCopyEx(g_app.render.renderer, render_target, NULL, &dst, angle, NULL, SDL_FLIP_NONE);
     }
     SDL_RenderPresent(g_app.render.renderer);
+    perf_present_end();
     // Restore render target for the next frame
     SDL_SetRenderTarget(g_app.render.renderer, render_target);
 }
@@ -304,7 +310,8 @@ int main(int argc, char *argv[]) {
             printf("  --debug                  Enable debug logging to stdout\n");
             printf("  --logfile <file>         Write debug log to <file> (implies --debug)\n");
             printf("  --logfile=<file>         Same as above, alternative syntax\n");
-            printf("  --rotate=<0-3>           Override display rotation: 0=none, 1=90 CW, 2=180, 3=270 CW\n");
+            printf("  --perf                   Log performance figures every 5 s (implies --debug)\n");
+            printf("  --rotate=<0-3>         Override display rotation: 0=none, 1=90 CW, 2=180, 3=270 CW\n");
             printf("  --keyb                   Use keyboard input instead of gamepad (no gamecontrollerdb needed)\n");
             printf("\nFiles (loaded from the directory containing the vtree binary):\n");
             printf("  config.ini               Main configuration (keys, display, active theme)\n");
@@ -332,6 +339,9 @@ int main(int argc, char *argv[]) {
         } else if (strncmp(argv[i], "--logfile=", 10) == 0) {
             g_app.diag.debug_log_file = fopen(argv[i] + 10, "w");
             g_app.diag.debug_mode = true;
+        } else if (strcmp(argv[i], "--perf") == 0) {
+            perf_enable();
+            g_app.diag.debug_mode = true;  // the figures go through the debug log
         } else if (strncmp(argv[i], "--rotate=", 9) == 0) {
             int r;
             if (ui_parse_uint(argv[i] + 9, 3, &r)) cmdline_rotation = r;
@@ -378,7 +388,7 @@ int main(int argc, char *argv[]) {
     load_config(ctx);
     if (cmdline_rotation >= 0) g_app.config.cfg.rotation     = cmdline_rotation;
     if (cmdline_keyb)          g_app.config.cfg.keyboard_mode = true;
-    ui_audio_open();
+    ui_audio_sync(ctx);
     lang_init(ctx);
     init_exe_dir();
     fonts_scan(ctx);   // builds the font list and selects cfg.font_path
@@ -484,13 +494,21 @@ int main(int argc, char *argv[]) {
     Uint32 next_tv_pgup_tick = 0, next_tv_pgdn_tick = 0;
     const Uint32 REPEAT_DELAY = 400, REPEAT_RATE = 60;
 
+    // A frame is drawn only when one is due (redraw.h); the first one at once
+    bool   dirty     = true;
+    Uint32 last_draw = 0;
+
     while (running) {
         Uint32 now = SDL_GetTicks();
 
         // Check background paste completion
-        paste_poll(ctx);
+        if (paste_poll(ctx)) dirty = true;
 
         while (SDL_PollEvent(&ev)) {
+            if (redraw_event_relevant(ev.type)) dirty = true;
+            // The textures are lost: render the text again
+            if (ev.type == SDL_RENDER_DEVICE_RESET) destroy_glyph_cache();
+
             if (ev.type == SDL_QUIT) {
                 remember_start_dirs(ctx);
                 running = false;
@@ -673,9 +691,21 @@ int main(int argc, char *argv[]) {
                 // ── OPEN-AS CHOOSER ───────────────────────────────────────────
                 } else if (g_app.explorer.current_mode == MODE_VIEW_CHOOSE) {
                     switch (dialogs_chooser_handle_button(ctx, btn)) {
-                    case DIALOGS_OPEN_TEXT:  viewer_open(ctx, dialogs_chooser_path(ctx));  break;
-                    case DIALOGS_OPEN_HEX:   hexview_open(ctx, dialogs_chooser_path(ctx)); break;
-                    case DIALOGS_OPEN_IMAGE: imgview_open(ctx, dialogs_chooser_path(ctx)); break;
+                    case DIALOGS_OPEN_TEXT:
+                        perf_mark("open text");
+                        viewer_open(ctx, dialogs_chooser_path(ctx));
+                        perf_mark("open text done");
+                        break;
+                    case DIALOGS_OPEN_HEX:
+                        perf_mark("open hex");
+                        hexview_open(ctx, dialogs_chooser_path(ctx));
+                        perf_mark("open hex done");
+                        break;
+                    case DIALOGS_OPEN_IMAGE:
+                        perf_mark("open image");
+                        imgview_open(ctx, dialogs_chooser_path(ctx));
+                        perf_mark("open image done");
+                        break;
                     case DIALOGS_OPEN_EXEC:  vtree_exec_script(dialogs_chooser_path(ctx)); break;
                     case DIALOGS_OPEN_NONE:  break;
                     }
@@ -739,7 +769,7 @@ int main(int argc, char *argv[]) {
             else if (g_app.explorer.current_mode == MODE_OSK && g_app.input.osk.kb_visible) { osk_move(ctx, -1, 0); }
             else if (g_app.explorer.current_mode == MODE_VIEW_TEXT)    { viewer_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_UP,   now); }
             else if (g_app.explorer.current_mode == MODE_VIEW_HEX)     { hexview_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_UP,  now); }
-            else if (g_app.explorer.current_mode == MODE_VIEW_IMAGE)   { imgview_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_UP,  now); }
+            else if (g_app.explorer.current_mode == MODE_VIEW_IMAGE)   { imgview_handle_repeat(ctx, SDL_CONTROLLER_BUTTON_DPAD_UP,  now); }
             next_up_tick = now + ((g_app.explorer.current_mode == MODE_VIEW_TEXT || g_app.explorer.current_mode == MODE_VIEW_HEX || g_app.explorer.current_mode == MODE_VIEW_IMAGE) ? VIEWER_RATE : REPEAT_RATE);
         }
         if (dpad_down_held && now >= next_down_tick) {
@@ -749,7 +779,7 @@ int main(int argc, char *argv[]) {
             else if (g_app.explorer.current_mode == MODE_OSK && g_app.input.osk.kb_visible) { osk_move(ctx, +1, 0); }
             else if (g_app.explorer.current_mode == MODE_VIEW_TEXT)    { viewer_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_DOWN,  now); }
             else if (g_app.explorer.current_mode == MODE_VIEW_HEX)     { hexview_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_DOWN, now); }
-            else if (g_app.explorer.current_mode == MODE_VIEW_IMAGE)   { imgview_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_DOWN, now); }
+            else if (g_app.explorer.current_mode == MODE_VIEW_IMAGE)   { imgview_handle_repeat(ctx, SDL_CONTROLLER_BUTTON_DPAD_DOWN, now); }
             next_down_tick = now + ((g_app.explorer.current_mode == MODE_VIEW_TEXT || g_app.explorer.current_mode == MODE_VIEW_HEX || g_app.explorer.current_mode == MODE_VIEW_IMAGE) ? VIEWER_RATE : REPEAT_RATE);
         }
         if (dpad_left_held && now >= next_left_tick) {
@@ -758,7 +788,7 @@ int main(int argc, char *argv[]) {
             else if (g_app.explorer.current_mode == MODE_OSK && !g_app.input.osk.kb_visible) osk_cursor_left(ctx);
             else if (g_app.explorer.current_mode == MODE_VIEW_TEXT)   viewer_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_LEFT,  now);
             else if (g_app.explorer.current_mode == MODE_VIEW_HEX)    hexview_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_LEFT, now);
-            else if (g_app.explorer.current_mode == MODE_VIEW_IMAGE)  imgview_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_LEFT, now);
+            else if (g_app.explorer.current_mode == MODE_VIEW_IMAGE)  imgview_handle_repeat(ctx, SDL_CONTROLLER_BUTTON_DPAD_LEFT, now);
             next_left_tick = now + (g_app.explorer.current_mode == MODE_VIEW_TEXT || g_app.explorer.current_mode == MODE_VIEW_HEX || g_app.explorer.current_mode == MODE_VIEW_IMAGE ? VIEWER_RATE : REPEAT_RATE);
         }
         if (dpad_right_held && now >= next_right_tick) {
@@ -767,7 +797,7 @@ int main(int argc, char *argv[]) {
             else if (g_app.explorer.current_mode == MODE_OSK && !g_app.input.osk.kb_visible) osk_cursor_right(ctx);
             else if (g_app.explorer.current_mode == MODE_VIEW_TEXT)   viewer_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_RIGHT,  now);
             else if (g_app.explorer.current_mode == MODE_VIEW_HEX)    hexview_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_RIGHT, now);
-            else if (g_app.explorer.current_mode == MODE_VIEW_IMAGE)  imgview_handle_button(ctx, SDL_CONTROLLER_BUTTON_DPAD_RIGHT, now);
+            else if (g_app.explorer.current_mode == MODE_VIEW_IMAGE)  imgview_handle_repeat(ctx, SDL_CONTROLLER_BUTTON_DPAD_RIGHT, now);
             next_right_tick = now + (g_app.explorer.current_mode == MODE_VIEW_TEXT || g_app.explorer.current_mode == MODE_VIEW_HEX || g_app.explorer.current_mode == MODE_VIEW_IMAGE ? VIEWER_RATE : REPEAT_RATE);
         }
         if (osk_bksp_held && now >= next_bksp_tick) {
@@ -801,7 +831,26 @@ int main(int argc, char *argv[]) {
             next_tv_pgdn_tick = now + VIEWER_RATE;
         }
 
+        ui_audio_sync(ctx);     // the UI Sounds setting may have changed
+
+        // ── Is a frame due? ──────────────────────────────────────────────────
+        // A held button (its repeats scroll and pan) and Snake move without
+        // further events; a finished disk scan is collected by the drawing.
+        const bool active =
+            dpad_up_held || dpad_down_held || dpad_left_held || dpad_right_held ||
+            osk_bksp_held || osk_cur_l_held || osk_cur_r_held ||
+            tv_pgup_held || tv_pgdn_held ||
+            g_app.explorer.current_mode == MODE_SNAKE ||
+            (g_app.explorer.current_mode == MODE_CONTEXT_MENU && diskinfo_results_ready(ctx));
+        if (!redraw_due(dirty, active, now, last_draw)) {
+            SDL_Delay(REDRAW_IDLE_DELAY_MS);
+            continue;
+        }
+        dirty     = false;
+        last_draw = now;
+
         render_next_frame();
+        perf_draw_begin();
 
         // The small fonts, the OSK's and the settings page's must be ready before the
         // first draw call of the frame
@@ -856,6 +905,7 @@ int main(int argc, char *argv[]) {
     }
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
+    viewer_close(ctx);
     hexview_close(ctx);
     imgview_close(ctx);
     paste_shutdown(ctx);      // aborts and joins any paste, before the renderer goes

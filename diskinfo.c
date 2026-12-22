@@ -395,6 +395,10 @@ bool diskinfo_is_active(AppContext *ctx) {
     return ctx->diskinfo->active;
 }
 
+bool diskinfo_results_ready(AppContext *ctx) {
+    return ctx->diskinfo->active && ctx->diskinfo->scan_ready;
+}
+
 // The modal's layout for the lines now held, and, from it, how many lines are visible (d->visible).
 // The draw and the input handler both call this, so the scrolling rules always see the current
 // number (not the last frame's).  The box is a wide body modal (the screen less len(80)); its body

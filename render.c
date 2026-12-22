@@ -2,18 +2,8 @@
 #include "render.h"
 #include "vtree_types.h"
 #include "lang.h"
+#include "text_cache.h"
 #include <string.h>
-
-#define GLYPH_CACHE_SIZE 128
-
-typedef struct {
-    char         text[MAX_PATH];
-    TTF_Font    *font;
-    SDL_Color    color;
-    SDL_Texture *texture;
-    int          w, h;
-    Uint32       last_used;
-} GlyphEntry;
 
 /* Module-internal state, deliberately not part of AppContext (restructure
  * plan, Decision 1 option B): draw_txt is the per-frame hot path and keeps a
@@ -22,11 +12,21 @@ typedef struct {
  * call destroy_glyph_cache(), or a new font at the same address could match old
  * entries. */
 static SDL_Renderer *renderer;                     /* borrowed; set by render_init() */
-static GlyphEntry    glyph_cache[GLYPH_CACHE_SIZE]; /* textures freed by destroy_glyph_cache() */
-static Uint32        glyph_frame;                  /* LRU clock, also drives caret blink */
+static TextCache     text_cache;                   /* textures freed by destroy_glyph_cache() */
+static Uint32        glyph_frame;                  /* LRU clock, in frames drawn */
+static unsigned      cache_hits, cache_misses;     /* for render_cache_stats() */
+
+static void release_texture(void *tex) {
+    SDL_DestroyTexture(tex);
+}
 
 void render_init(SDL_Renderer *r) {
     renderer = r;
+    text_cache_init(&text_cache, release_texture);
+}
+
+void render_set_view_size(int view_w, int view_h) {
+    text_cache_set_budget(&text_cache, text_cache_budget(view_w, view_h));
 }
 
 void render_next_frame(void) {
@@ -71,6 +71,20 @@ size_t expand_tabs(char *dst, size_t dst_size, const char *src, size_t src_len) 
     return out;
 }
 
+size_t tab_chunk_end(const char *s, size_t i, size_t len, int cols) {
+    int col = 0;
+    while (i < len && col < cols) {
+        if (s[i] == '\t') {
+            col += RENDER_TAB_STOP - col % RENDER_TAB_STOP;
+            i++;
+        } else {
+            i = utf8_next(s, i, len);
+            col++;
+        }
+    }
+    return i;
+}
+
 // ---------------------------------------------------------------------------
 // Glyph cache
 // ---------------------------------------------------------------------------
@@ -102,10 +116,14 @@ static void charset_clear_slot(CharSlot *s) {
     s->font = NULL;
 }
 
+void render_cache_stats(unsigned *hits, unsigned *misses, size_t *bytes) {
+    *hits   = cache_hits;
+    *misses = cache_misses;
+    *bytes  = text_cache.bytes;
+}
+
 void destroy_glyph_cache(void) {
-    for (int i = 0; i < GLYPH_CACHE_SIZE; i++) {
-        if (glyph_cache[i].texture) { SDL_DestroyTexture(glyph_cache[i].texture); glyph_cache[i].texture = NULL; }
-    }
+    text_cache_clear(&text_cache);
     for (int i = 0; i < CHARSET_SLOTS; i++) charset_clear_slot(&charset[i]);
 }
 
@@ -145,33 +163,36 @@ void draw_char_centred(TTF_Font *f, char ch, const SDL_Rect *box, SDL_Color col)
     SDL_RenderCopy(renderer, s->tex[idx], NULL, &r);
 }
 
+// The cached textures are white, so one serves every colour.  Both mods are set
+// on every draw.  Alpha 0 draws opaque, as TTF_RenderUTF8_Blended treats it.
+static void copy_tinted(SDL_Texture *tex, int x, int y, int w, int h, SDL_Color col) {
+    SDL_SetTextureColorMod(tex, col.r, col.g, col.b);
+    SDL_SetTextureAlphaMod(tex, col.a ? col.a : SDL_ALPHA_OPAQUE);
+    SDL_Rect r = { x, y, w, h };
+    SDL_RenderCopy(renderer, tex, NULL, &r);
+}
+
 void draw_txt(TTF_Font *f, const char *txt, int x, int y, SDL_Color col) {
     if (!f || !txt || !txt[0]) return;
-    for (int i = 0; i < GLYPH_CACHE_SIZE; i++) {
-        GlyphEntry *e = &glyph_cache[i];
-        if (!e->texture) continue;
-        if (e->font == f && e->color.r == col.r && e->color.g == col.g &&
-            e->color.b == col.b && e->color.a == col.a &&
-            strncmp(e->text, txt, MAX_PATH - 1) == 0) {
-            e->last_used = glyph_frame;
-            SDL_Rect r = { x, y, e->w, e->h }; SDL_RenderCopy(renderer, e->texture, NULL, &r);
-            return;
-        }
+    int w, h;
+    SDL_Texture *tex = text_cache_find(&text_cache, f, txt, glyph_frame, &w, &h);
+    if (tex) {
+        cache_hits++;
+        copy_tinted(tex, x, y, w, h, col);
+        return;
     }
-    SDL_Surface *surf = TTF_RenderUTF8_Blended(f, txt, col);
+    cache_misses++;
+    const SDL_Color white = { 255, 255, 255, 255 };
+    SDL_Surface *surf = TTF_RenderUTF8_Blended(f, txt, white);
     if (!surf) return;
-    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, surf);
-    int slot = 0; Uint32 oldest = UINT32_MAX;
-    for (int i = 0; i < GLYPH_CACHE_SIZE; i++) {
-        if (!glyph_cache[i].texture) { slot = i; oldest = 0; break; }
-        if (glyph_cache[i].last_used < oldest) { oldest = glyph_cache[i].last_used; slot = i; }
-    }
-    if (glyph_cache[slot].texture) SDL_DestroyTexture(glyph_cache[slot].texture);
-    strncpy(glyph_cache[slot].text, txt, MAX_PATH - 1); glyph_cache[slot].text[MAX_PATH - 1] = '\0';
-    glyph_cache[slot].font = f; glyph_cache[slot].color = col; glyph_cache[slot].texture = tex;
-    glyph_cache[slot].w = surf->w; glyph_cache[slot].h = surf->h; glyph_cache[slot].last_used = glyph_frame;
-    SDL_Rect r = { x, y, surf->w, surf->h }; SDL_RenderCopy(renderer, tex, NULL, &r);
+    tex = SDL_CreateTextureFromSurface(renderer, surf);
+    w = surf->w;
+    h = surf->h;
     SDL_FreeSurface(surf);
+    if (!tex) return;
+    const bool kept = text_cache_insert(&text_cache, f, txt, tex, w, h, glyph_frame);
+    copy_tinted(tex, x, y, w, h, col);
+    if (!kept) SDL_DestroyTexture(tex);          // no memory or no slot: drawn uncached
 }
 
 // ---------------------------------------------------------------------------

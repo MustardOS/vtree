@@ -11,7 +11,7 @@
 
 /* Rows per tab, Save and Close included (they are always the last two). */
 #define GENERAL_ROWS 12
-#define DISPLAY_ROWS 12
+#define DISPLAY_ROWS 13      /* the system fonts row is left out when there is no system font folder */
 #define KEYS_ROWS    15
 
 /* The row where each group after the first starts (the first starts at row 0).
@@ -19,7 +19,7 @@
 #define GENERAL_G1 5
 #define GENERAL_G2 8
 #define DISPLAY_G1 3
-#define DISPLAY_G2 6
+#define DISPLAY_G2 7
 #define KEYS_G1    7
 
 typedef struct { int first_row; const char *key; } SettingsGroup;
@@ -46,7 +46,7 @@ static const char *const general_labels[GENERAL_ROWS] = {
     "Settings_ExecScripts", "Settings_UISounds", "Settings_SaveConfig", "Settings_Close" };
 static const char *const display_labels[DISPLAY_ROWS] = {
     "Settings_Rotation", "Settings_ScreenWidth", "Settings_ScreenHeight", "Settings_ThemePreset",
-    "Settings_TintIcons", "Settings_FontFile", "Settings_FontList", "Settings_FontHeader",
+    "Settings_TintIcons", "Settings_FontFile", "Settings_ShowSystemFonts", "Settings_FontList", "Settings_FontHeader",
     "Settings_FontFooter", "Settings_FontMenu", "Settings_SaveConfig", "Settings_Close" };
 static const char *const keys_labels[KEYS_ROWS] = {
     "Settings_KeyConfirm", "Settings_KeyBack", "Settings_KeyMenu", "Settings_KeyMenu2", "Settings_KeyMark",

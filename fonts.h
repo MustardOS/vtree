@@ -2,16 +2,26 @@
 #define FONTS_H
 
 #include "appcontext.h"
+#include <stddef.h>
 
-/* The font file list (fonts/ next to the executable) and the selection in it.
- * Both are private to fonts.c.  The five TTF_Font handles live in ctx->render;
+/* The font file list (fonts/ next to the executable and, with
+ * cfg.show_system_fonts, the system font folder; see font_list.h) and the
+ * selection in it.  Both are private to fonts.c.  The five TTF_Font handles live in ctx->render;
  * these functions open, reopen and close them.  TTF_Init() must have been
  * called, and TTF_Quit() must not be until after fonts_close(). */
 
 /* Build the sorted list from ctx->render.exe_dir (which must already be set)
- * and select cfg.font_path, or the first file.  Sets render.font_path if any
- * font was found. */
+ * and select cfg.font_path, or the default (the first file) if it is not there.
+ * Sets render.font_path if any font was found. */
 void fonts_scan(AppContext *ctx);
+
+/* Whether there is a system font folder to offer. */
+bool fonts_system_available(void);
+
+/* Apply a change of cfg.show_system_fonts: rescan, select and load.  Turning it
+ * off while a system font is in use selects the default and writes it to
+ * cfg.font_path.  A font that will not load leaves a working one in use. */
+void fonts_set_system(AppContext *ctx);
 
 /* Debug log of the list, marking the selected entry. */
 void fonts_log_list(void);
@@ -75,14 +85,27 @@ unsigned fonts_small_generation(void);
  * with no fonts or if none loads. */
 bool fonts_cycle(AppContext *ctx, int dir);
 
-/* Index of the selected file, for fonts_restore_index(). */
-int fonts_current_index(void);
+/* Path of the selected file, or "" with no fonts, for fonts_restore().  Borrowed
+ * until the list is rebuilt. */
+const char *fonts_selected_path(void);
 
-/* Select a previously saved index and resync render.font_path.  Does not
- * reload the handles. */
-void fonts_restore_index(AppContext *ctx, int idx);
+/* Select a previously saved path (rescanning first if cfg.show_system_fonts has
+ * changed) or, if it is gone, what cfg.font_path names, and resync
+ * render.font_path.  Does not reload the handles. */
+void fonts_restore(AppContext *ctx, const char *path);
 
-/* Basename of the selected file, or NULL with no fonts.  Borrowed. */
+/* The config.ini value of the selected file, or NULL with no fonts.  Borrowed
+ * until the list is rebuilt. */
 const char *fonts_current_name(void);
+
+/* The selected font's own name, for showing (see font_name.h), or NULL with no
+ * fonts.  Borrowed until the next call or rescan.  Only the selected file is
+ * opened, once, when the selection has changed.  config.ini keeps
+ * fonts_current_name(). */
+const char *fonts_current_display_name(void);
+
+/* The bundled fixed-width font's path in out, or the selected font's if the
+ * bundled file is absent.  False with neither. */
+bool fonts_fixed_path(const AppContext *ctx, char *out, size_t cap);
 
 #endif /* FONTS_H */

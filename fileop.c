@@ -3,6 +3,7 @@
 #define _DEFAULT_SOURCE
 
 #include "fileop.h"
+#include "perf.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -73,6 +74,7 @@ static int sort_files(const void* a, const void* b) {
 
 bool load_dir(AppContext *ctx, int p_idx, const char* path) {
     vtree_log("[load_dir] pane %d: %s\n", p_idx + 1, path);
+    perf_mark("load_dir");
     DIR* dir = opendir(path);
     if (!dir) { vtree_log("[load_dir] opendir FAILED: %s (errno %d: %s)\n", path, errno, strerror(errno)); return false; }
 
@@ -134,6 +136,7 @@ bool load_dir(AppContext *ctx, int p_idx, const char* path) {
 
     int start = (s->file_count > 0 && strcmp(s->files[0].name, "..") == 0) ? 1 : 0;
     qsort(&s->files[start], s->file_count - start, sizeof(FileEntry), sort_files);
+    perf_mark("load_dir done");
     vtree_log("[load_dir] pane %d: %d entries loaded\n", p_idx + 1, s->file_count);
     return true;
 }

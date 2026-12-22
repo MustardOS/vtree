@@ -1,42 +1,30 @@
 // fonts.c — font file list, selection, and the TTF handles in ctx->render
 #include "fonts.h"
 #include "fileop.h"
+#include "font_list.h"
+#include "font_name.h"
 #include "render.h"
-#include <ctype.h>
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
-// ---------------------------------------------------------------------------
-// Font file list — populated by fonts_scan() at startup
-// ---------------------------------------------------------------------------
-#define MAX_FONT_FILES 64
-static char font_files[MAX_FONT_FILES][MAX_PATH];
-static int  font_file_count  = 0;
-static int  current_font_idx = 0;
-static int  loaded_font_idx  = -1;   // file the handles were opened from, -1 = none
-static unsigned main_generation;     // changes whenever the five main handles are reopened
+// The bundled fixed-width font, for views that need one whatever is selected
+#define FIXED_FONT_FILE "JetBrainsMono-Medium.ttf"
 
-static bool has_font_ext(const char *name) {
-    size_t nl = strlen(name);
-    if (nl < 5) return false;
-    const char *e = name + nl - 4;
-    char lc[5];
-    for (int i = 0; i < 4; i++) lc[i] = (char)tolower((unsigned char)e[i]);
-    lc[4] = '\0';
-    return strcmp(lc, ".ttf") == 0 || strcmp(lc, ".otf") == 0;
-}
+// A selection and the handles outlive a rescan, so the list's indices are never
+// used to remember them across one: the loaded file is remembered by its path
+static FontList list;                      // owned; released by fonts_close()
+static bool     list_has_system;           // whether the list was made with the system fonts
+static int      current_font_idx = 0;
+static char     loaded_path[MAX_PATH];     // file the handles were opened from, "" = none
+static unsigned main_generation;           // changes whenever the five main handles are reopened
 
-static const char *font_basename(const char *path) {
-    const char *sl = strrchr(path, '/');
-    return sl ? sl + 1 : path;
-}
+// The shown name of one file, read when first asked for
+static char display_name[FONT_NAME_LEN];
+static int  display_idx = -1;              // entry it belongs to, -1 = none
 
-// Compare two font_files entries by basename for qsort
-static int font_name_cmp(const void *a, const void *b) {
-    return strcmp(font_basename(a), font_basename(b));
-}
+typedef char paths_fit[(MAX_PATH >= FONT_PATH_MAX) ? 1 : -1];
 
 // ---------------------------------------------------------------------------
 // Sized font sets: groups of handles whose pixel sizes the owner derives (the
@@ -54,9 +42,9 @@ typedef struct {
     bool        share;                // handles of equal pixel size are one TTF_Font
     int         count;                // handles in the set, at most SIZED_SET_MAX
     int         open_px[SIZED_SET_MAX];   // sizes of the open handles
-    int         open_file;            // font_files index they came from, -1 = none open
+    bool        open;                 // opened from the main handles' file
     int         fail_px[SIZED_SET_MAX];   // the request that failed last ...
-    int         fail_file;            // ... and its file, -1 = no failure recorded
+    bool        failed;               // ... if one is recorded
     unsigned    generation;           // changes whenever the handles do
 } SizedFontSet;
 
@@ -68,8 +56,8 @@ typedef char small_set_fits[(FONT_SMALL_COUNT <= SIZED_SET_MAX) ? 1 : -1];
 // The OSK's handles are all different sizes' worth and stay separate; the settings
 // page's three small roles (keybind badges, group headings, L1/R1 badges) share a
 // handle where their sizes are equal.
-static SizedFontSet osk_set      = { "OSK",      false, OSK_FONT_COUNT,      { 0 }, -1, { 0 }, -1, 0 };
-static SizedFontSet small_set    = { "Small",    true,  FONT_SMALL_COUNT,    { 0 }, -1, { 0 }, -1, 0 };
+static SizedFontSet osk_set      = { "OSK",      false, OSK_FONT_COUNT,      { 0 }, false, { 0 }, false, 0 };
+static SizedFontSet small_set    = { "Small",    true,  FONT_SMALL_COUNT,    { 0 }, false, { 0 }, false, 0 };
 
 // Close a set's handles, each distinct TTF_Font once (shared handles appear in
 // several slots).  The caller drops the glyph cache.
@@ -80,7 +68,7 @@ static void set_close(SizedFontSet *s, TTF_Font **handles) {
         if (handles[i] && !dup) TTF_CloseFont(handles[i]);
     }
     for (int i = 0; i < s->count; i++) handles[i] = NULL;
-    s->open_file = -1;
+    s->open = false;
     s->generation++;
 }
 
@@ -88,17 +76,17 @@ static void set_close(SizedFontSet *s, TTF_Font **handles) {
 // at those sizes.  Cheap when nothing changed.  A failed request is logged once
 // and not retried until the request or the main fonts change.
 static bool set_ensure(SizedFontSet *s, TTF_Font **handles, const int *px) {
-    if (loaded_font_idx < 0) return false;       // no font file to open from
+    if (!loaded_path[0]) return false;           // no font file to open from
 
-    bool same = s->open_file == loaded_font_idx;
+    bool same = s->open;
     for (int i = 0; same && i < s->count; i++)
         same = handles[i] && s->open_px[i] == px[i];
     if (same) return true;
 
-    if (s->fail_file == loaded_font_idx && memcmp(s->fail_px, px, sizeof(int) * (size_t)s->count) == 0)
+    if (s->failed && memcmp(s->fail_px, px, sizeof(int) * (size_t)s->count) == 0)
         return false;                            // already failed for exactly this
 
-    const char *fp = font_files[loaded_font_idx];
+    const char *fp = loaded_path;
     TTF_Font *fresh[SIZED_SET_MAX];
     bool owns[SIZED_SET_MAX];                    // false: this slot shares an earlier slot's handle
     for (int i = 0; i < s->count; i++) {
@@ -114,7 +102,7 @@ static bool set_ensure(SizedFontSet *s, TTF_Font **handles, const int *px) {
             while (i > 0) { --i; if (owns[i]) TTF_CloseFont(fresh[i]); }   // only what this call opened, once each
             set_close(s, handles);
             destroy_glyph_cache();               // entries for the closed handles
-            s->fail_file = loaded_font_idx;
+            s->failed = true;
             memcpy(s->fail_px, px, sizeof(int) * (size_t)s->count);
             return false;
         }
@@ -125,17 +113,17 @@ static bool set_ensure(SizedFontSet *s, TTF_Font **handles, const int *px) {
         handles[i] = fresh[i];
         s->open_px[i] = px[i];
     }
-    s->open_file = loaded_font_idx;
-    s->fail_file = -1;
+    s->open = true;
+    s->failed = false;
     destroy_glyph_cache();
     return true;
 }
 
-// Close every set and forget failures (the main fonts or the file list changed)
+// Close every set and forget failures (the main fonts changed)
 static void sets_close(AppRender *r) {
     set_close(&osk_set, r->font_osk);
     set_close(&small_set, r->font_small);
-    osk_set.fail_file = small_set.fail_file = -1;
+    osk_set.failed = small_set.failed = false;
 }
 
 bool fonts_osk_ensure(AppContext *ctx, const int px[OSK_FONT_COUNT]) {
@@ -154,60 +142,60 @@ unsigned fonts_small_generation(void) {
     return small_set.generation;
 }
 
-void fonts_scan(AppContext *ctx) {
-    font_file_count = 0;
-    loaded_font_idx = -1;
-    // The list changes, so file indices mean something else: drop the sized
-    // sets (and the cache that may hold them) and the failure records
-    sets_close(&ctx->render);
-    destroy_glyph_cache();
+// ---------------------------------------------------------------------------
+// The list and the selection
+// ---------------------------------------------------------------------------
+static void sync_font_path(AppContext *ctx) {
+    if (current_font_idx < list.count)
+        copy_str(ctx->render.font_path, list.items[current_font_idx].path, sizeof(ctx->render.font_path));
+}
 
-    // Scan fonts/ subdirectory next to the executable — the only font source
+// The entry cfg.font_path names, or else the default: the first of the list
+static int configured_index(const AppContext *ctx) {
+    const char *want = ctx->config.cfg.font_path;
+    const int i = font_list_find(&list, want, FONT_SYSTEM_DIR);
+    if (i >= 0) return i;
+    if (want[0]) vtree_log("Font not available: %s; using the default\n", want);
+    return 0;
+}
+
+// (Re)build the list as cfg.show_system_fonts says.  The selection is left to the caller.
+static void build_list(AppContext *ctx) {
     char fonts_dir[MAX_PATH];
     snprintf(fonts_dir, MAX_PATH, "%s/fonts", ctx->render.exe_dir);
-    DIR *d = opendir(fonts_dir);
-    if (d) {
-        struct dirent *de;
-        while ((de = readdir(d)) && font_file_count < MAX_FONT_FILES) {
-            if (!has_font_ext(de->d_name)) continue;
-            snprintf(font_files[font_file_count++], MAX_PATH, "%s/%s", fonts_dir, de->d_name);
-        }
-        closedir(d);
-    }
-
-    // Sort all entries by basename
-    if (font_file_count > 1)
-        qsort(font_files, font_file_count, MAX_PATH, font_name_cmp);
-
-    // Match current_font_idx to cfg.font_path; if blank, use first available font
+    list_has_system = ctx->config.cfg.show_system_fonts;
+    font_list_scan(&list, fonts_dir, list_has_system ? FONT_SYSTEM_DIR : NULL);
+    display_idx = -1;
     current_font_idx = 0;
-    if (ctx->config.cfg.font_path[0]) {
-        const char *want = font_basename(ctx->config.cfg.font_path);
-        for (int i = 0; i < font_file_count; i++) {
-            if (strcmp(font_basename(font_files[i]), want) == 0) { current_font_idx = i; break; }
-        }
-    }
+    if (list.dropped || list.pruned)
+        vtree_log("WARNING: font scan left out %d font file(s) and %d folder(s)\n", list.dropped, list.pruned);
+}
 
-    // Keep the resolved full path in sync for hexview auto-sizer
-    if (font_file_count > 0)
-        copy_str(ctx->render.font_path, font_files[current_font_idx], sizeof(ctx->render.font_path));
+void fonts_scan(AppContext *ctx) {
+    build_list(ctx);
+    current_font_idx = configured_index(ctx);
+    sync_font_path(ctx);
+}
+
+bool fonts_system_available(void) {
+    return font_list_dir_exists(FONT_SYSTEM_DIR);
 }
 
 void fonts_log_list(void) {
-    vtree_log("Fonts found: %d\n", font_file_count);
-    for (int i = 0; i < font_file_count; i++)
-        vtree_log("  [%d] %s%s\n", i, font_files[i], i == current_font_idx ? "  <active>" : "");
+    vtree_log("Fonts found: %d\n", list.count);
+    for (int i = 0; i < list.count; i++)
+        vtree_log("  [%d] %s%s\n", i, list.items[i].path, i == current_font_idx ? "  <active>" : "");
 }
 
 #define FONT_HANDLES 5
 
-// Open all five handles from font_files[idx], or none of them.  On success the
+// Open all five handles from entry idx, or none of them.  On success the
 // old handles are closed, the glyph cache is dropped, and the selection and
 // render.font_path move to idx.  On failure nothing changes.  The sized sets
 // are closed too; their owners' prepare functions reopen them next frame.
 static bool load_font(AppContext *ctx, int idx) {
     AppRender *r = &ctx->render;
-    const char *fp = font_files[idx];
+    const char *fp = list.items[idx].path;
     TTF_Font **slot[FONT_HANDLES] = {
         &r->font_list, &r->font_header, &r->font_footer, &r->font_menu, &r->font_hex
     };
@@ -234,7 +222,8 @@ static bool load_font(AppContext *ctx, int idx) {
     sets_close(r);
     destroy_glyph_cache();
     main_generation++;
-    current_font_idx = loaded_font_idx = idx;
+    current_font_idx = idx;
+    copy_str(loaded_path, fp, sizeof(loaded_path));
     copy_str(r->font_path, fp, sizeof(r->font_path));
     return true;
 }
@@ -251,7 +240,7 @@ static void compute_ui(AppContext *ctx) {
 static void log_reloaded(const AppContext *ctx) {
     const UiScale *u = &ctx->render.ui;
     vtree_log("Fonts reloaded: %s  list=%d header=%d footer=%d menu=%d hex=%d\n",
-              font_files[current_font_idx], u->font_px[UI_FONT_LIST], u->font_px[UI_FONT_HEADER],
+              loaded_path, u->font_px[UI_FONT_LIST], u->font_px[UI_FONT_HEADER],
               u->font_px[UI_FONT_FOOTER], u->font_px[UI_FONT_MENU], u->font_px[UI_FONT_HEX]);
 }
 
@@ -260,10 +249,10 @@ static void log_reloaded(const AppContext *ctx) {
 static bool open_first_loadable(AppContext *ctx) {
     const UiScale *u = &ctx->render.ui;
     int selected = current_font_idx;
-    for (int n = 0; n < font_file_count; n++) {
-        int idx = (selected + n) % font_file_count;
+    for (int n = 0; n < list.count; n++) {
+        int idx = (selected + n) % list.count;
         if (!load_font(ctx, idx)) continue;
-        vtree_log("Font: %s\n", font_files[idx]);
+        vtree_log("Font: %s\n", loaded_path);
         vtree_log("  list=%dpx OK  header=%dpx OK  footer=%dpx OK  menu=%dpx OK  hex=%dpx OK  (scale %d/%d, max %dpx)\n",
                   u->font_px[UI_FONT_LIST], u->font_px[UI_FONT_HEADER], u->font_px[UI_FONT_FOOTER],
                   u->font_px[UI_FONT_MENU], u->font_px[UI_FONT_HEX], u->num, u->den, u->font_max);
@@ -274,7 +263,7 @@ static bool open_first_loadable(AppContext *ctx) {
 
 void fonts_open(AppContext *ctx) {
     compute_ui(ctx);                             // even with no font to open: the sizes are still defined
-    if (font_file_count == 0) {
+    if (list.count == 0) {
         vtree_log("WARNING: no fonts found in ./fonts/ — text will not render\n");
         return;
     }
@@ -295,7 +284,7 @@ void fonts_open(AppContext *ctx) {
 }
 
 bool fonts_reload(AppContext *ctx) {
-    if (font_file_count == 0) {                  // nothing to open: the sizes are still defined
+    if (list.count == 0) {                       // nothing to open: the sizes are still defined
         compute_ui(ctx);
         return true;
     }
@@ -309,20 +298,38 @@ bool fonts_reload(AppContext *ctx) {
     }
     ctx->render.ui = previous;
     // The old handles stay: move the selection back to the file they came from
-    if (loaded_font_idx >= 0) {
-        current_font_idx = loaded_font_idx;
-        copy_str(ctx->render.font_path, font_files[current_font_idx], sizeof(ctx->render.font_path));
+    const int idx = font_list_find_path(&list, loaded_path);
+    if (idx >= 0) {
+        current_font_idx = idx;
+        sync_font_path(ctx);
     }
     return false;
 }
 
 bool fonts_refresh(AppContext *ctx) {
-    if (font_file_count > 0 && loaded_font_idx == current_font_idx && ctx->render.font_list) {
+    if (current_font_idx < list.count && ctx->render.font_list &&
+        strcmp(list.items[current_font_idx].path, loaded_path) == 0) {
         UiScale want;
         ui_scale_compute(ctx->render.view_w, ctx->render.view_h, ctx->config.cfg.font_override, &want);
         if (ui_scale_equal(&want, &ctx->render.ui)) return true;      // nothing differs
     }
     return fonts_reload(ctx);
+}
+
+void fonts_set_system(AppContext *ctx) {
+    const int loaded = font_list_find_path(&list, loaded_path);
+    const bool system_in_use = loaded >= list.local_count;
+    build_list(ctx);
+    const bool fall_back = system_in_use && !list_has_system;
+    current_font_idx = fall_back ? 0 : configured_index(ctx);
+    sync_font_path(ctx);
+    if (list.count == 0) return;                 // the handles in use stay
+    if (fall_back)
+        copy_str(ctx->config.cfg.font_path, list.items[0].key, sizeof(ctx->config.cfg.font_path));
+    if (strcmp(list.items[current_font_idx].path, loaded_path) != 0 && !open_first_loadable(ctx)) {
+        const int idx = font_list_find_path(&list, loaded_path);
+        if (idx >= 0) { current_font_idx = idx; sync_font_path(ctx); }
+    }
 }
 
 void fonts_close(AppContext *ctx) {
@@ -334,37 +341,71 @@ void fonts_close(AppContext *ctx) {
     if (r->font_hex)    TTF_CloseFont(r->font_hex);
     r->font_list = r->font_header = r->font_footer = r->font_menu = r->font_hex = NULL;
     sets_close(r);
+    font_list_free(&list);
+    loaded_path[0] = '\0';
+    current_font_idx = 0;
+    display_idx = -1;
 }
 
 bool fonts_cycle(AppContext *ctx, int dir) {
-    if (font_file_count < 1) return false;
+    if (list.count < 1) return false;
     // Skip fonts that will not load, at most once round the list
     int idx = current_font_idx;
-    for (int n = 0; n < font_file_count; n++) {
-        idx = (idx + dir + font_file_count) % font_file_count;
+    for (int n = 0; n < list.count; n++) {
+        idx = (idx + dir + list.count) % list.count;
         if (!load_font(ctx, idx)) continue;
-        const char *bn = font_basename(font_files[idx]);
-        vtree_log("Font file: %s -> %s\n", ctx->config.cfg.font_path, bn);
-        copy_str(ctx->config.cfg.font_path, bn, sizeof(ctx->config.cfg.font_path));
+        const char *key = list.items[idx].key;
+        vtree_log("Font file: %s -> %s\n", ctx->config.cfg.font_path, key);
+        copy_str(ctx->config.cfg.font_path, key, sizeof(ctx->config.cfg.font_path));
         log_reloaded(ctx);
         return true;
     }
     return false;
 }
 
-int fonts_current_index(void) {
-    return current_font_idx;
+const char *fonts_selected_path(void) {
+    return current_font_idx < list.count ? list.items[current_font_idx].path : "";
 }
 
-void fonts_restore_index(AppContext *ctx, int idx) {
-    if (idx < 0 || idx >= font_file_count) return;       // not a selection this list can hold
-    current_font_idx = idx;
-    if (font_file_count > 0 && current_font_idx < font_file_count)
-        copy_str(ctx->render.font_path, font_files[current_font_idx], sizeof(ctx->render.font_path));
+void fonts_restore(AppContext *ctx, const char *path) {
+    if (list_has_system != ctx->config.cfg.show_system_fonts) build_list(ctx);
+    const int idx = font_list_find_path(&list, path);
+    current_font_idx = idx >= 0 ? idx : configured_index(ctx);
+    sync_font_path(ctx);
+}
+
+const char *fonts_current_display_name(void) {
+    if (current_font_idx >= list.count) return NULL;
+    if (display_idx != current_font_idx) {
+        // Only this file is opened; one that will not open shows as its file name
+        const FontEntry *e = &list.items[current_font_idx];
+        display_name[0] = '\0';
+        TTF_Font *f = TTF_OpenFont(e->path, 12);   // any size: only the names are read
+        if (f) {
+            // The strings belong to the handle: copied before it is closed
+            font_name_compose(TTF_FontFaceFamilyName(f), TTF_FontFaceStyleName(f),
+                              display_name, FONT_NAME_LEN);
+            TTF_CloseFont(f);
+        } else {
+            vtree_log("Font name not read: %s: %s\n", e->path, TTF_GetError());
+        }
+        font_name_finish(display_name, font_list_basename(e->key),
+                         font_list_name_shared(&list, current_font_idx) ? e->key : NULL);
+        display_idx = current_font_idx;
+    }
+    return display_name;
 }
 
 const char *fonts_current_name(void) {
-    if (font_file_count > 0 && current_font_idx < font_file_count)
-        return font_basename(font_files[current_font_idx]);
-    return NULL;
+    return current_font_idx < list.count ? list.items[current_font_idx].key : NULL;
+}
+
+bool fonts_fixed_path(const AppContext *ctx, char *out, size_t cap) {
+    if (cap == 0) return false;
+    const int n = snprintf(out, cap, "%s/fonts/%s", ctx->render.exe_dir, FIXED_FONT_FILE);
+    struct stat st;
+    if (n >= 0 && (size_t)n < cap && stat(out, &st) == 0 && S_ISREG(st.st_mode)) return true;
+    // Without the bundled file, the selected font
+    copy_str(out, ctx->render.font_path, cap);
+    return out[0] != '\0';
 }

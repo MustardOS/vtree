@@ -574,6 +574,10 @@ void dialogs_about_draw(AppContext *ctx) {
 // ---------------------------------------------------------------------------
 // Input and drawing
 // ---------------------------------------------------------------------------
+bool dialogs_message_is_active(AppContext *ctx) {
+    return ctx->dialogs->message_active;
+}
+
 bool dialogs_dismiss(AppContext *ctx) {
     DialogsState *d = ctx->dialogs;
     if (d->message_active) {
